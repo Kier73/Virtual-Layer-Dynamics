@@ -312,3 +312,51 @@ def test_concurrent_http_vantage_with_disk_backing_and_persisted_reentrant_journ
     assert len(journal) == 32  # 8 workers * (sm.admit + vantage.admit + sm.read + vantage.read)
     reloaded = HashChainedJournal(tmp_path / "vantage.jsonl")
     assert reloaded.verify() == journal.head_digest
+
+
+def test_native_rust_zero_float_q16_kernels() -> None:
+    native = get_native_accelerator()
+    if not native.available:
+        pytest.skip("rustc not available on host")
+
+    # 1. bilinear_periodic_matvec_q16
+    out_mv = native.bilinear_periodic_matvec_q16(
+        rows=2,
+        cols=4,
+        alpha_q16=65536,
+        beta_q16=0,
+        gamma_q16=0,
+        delta_q16=0,
+        orbit_q16=[65536, 0],
+        stride=1,
+        x_q16=[65536, 65536, 65536, 65536],
+    )
+    assert out_mv == [6 * 65536, 6 * 65536]
+    assert all(isinstance(v, int) for v in out_mv)
+
+    # 2. rms_norm_q16
+    out_rms = native.rms_norm_q16([[65536, 65536, 65536, 65536]], [65536, 65536, 65536, 65536], eps_q16=0)
+    assert out_rms == [[65536, 65536, 65536, 65536]]
+    with pytest.raises(RuntimeError):
+        native.rms_norm_q16([[65536]], [65536], eps_q16=-1)
+
+    # 3. dequant_f8_e4m3_ue8m0_block_q16 (including NaN fail-closed)
+    out_dq = native.dequant_f8_e4m3_ue8m0_block_q16(bytes([0x38, 0xB8]), 1, 2, bytes([127]), 1, block_r=1, block_c=2)
+    assert out_dq == [[65536, -65536]]
+    with pytest.raises(ValueError):
+        native.dequant_f8_e4m3_ue8m0_block_q16(bytes([0x7F, 0x38]), 1, 2, bytes([127]), 1, block_r=1, block_c=2)
+
+    # 4. sinkhorn_birkhoff_q16
+    pre, post, comb = native.sinkhorn_birkhoff_q16(
+        [[0] * 8],
+        [65536, 65536, 65536],
+        [0] * 8,
+        hc_mult=2,
+        sinkhorn_iters=4,
+        eps_q16=1,
+    )
+    assert len(pre) == 1 and len(post) == 1 and len(comb) == 1
+    for row in comb[0]:
+        for v in row:
+            assert isinstance(v, int)
+            assert abs(v - 32768) <= 4
