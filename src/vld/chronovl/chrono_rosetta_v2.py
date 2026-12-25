@@ -172,50 +172,34 @@ def eval_newton_gregory(coeffs: list[int], k: int) -> int:
 def analyze_acyclic_mul_polynomiality(instrs: list[tuple]) -> tuple[bool, int, set[int]]:
     """Static Acyclic-MUL Polynomiality Certificate:
     Certifies that a straight-line basic block with MUL produces exact integer polynomials
-    in iteration index k (refusing cyclic MUL such as x' = x*x or doubling x' = 2*x via ADD/SUB),
+    in iteration index k (refusing cyclic MUL such as x' = x*x, doubling x' = 2*x via ADD/SUB,
+    and oscillating negation x' = -x via `MULI r, r, -1` or `SUB r, 0, r` since (-1)^k is non-polynomial),
     and returns the exact static upper bound on polynomial degree.
     """
     if not all(ins[0] in {"MOV", "MOVI", "ADD", "SUB", "ADDI", "MUL", "MULI"} for ins in instrs):
         return False, -1, set()
     deps = {r: {r} for r in range(8)}
-    mul_in: dict[int, set[int]] = {r: set() for r in range(8)}
-    scl_in: dict[int, set[int]] = {r: set() for r in range(8)}
     written: set[int] = set()
 
     for ins in instrs:
         op, rd = ins[0], ins[1]
         written.add(rd)
         if op == "MOVI":
-            deps[rd], mul_in[rd], scl_in[rd] = set(), set(), set()
+            deps[rd] = set()
         elif op in ("MOV", "ADDI"):
-            ra = ins[2]
-            deps[rd], mul_in[rd], scl_in[rd] = set(deps[ra]), set(mul_in[ra]), set(scl_in[ra])
-        elif op in ("ADD", "SUB"):
-            ra, rb = ins[2], ins[3]
-            # Hardening: check overlap on BOTH ADD and SUB to prevent `tmp=0-x; x=x-tmp` (=2x) bypass!
-            overlap = deps[ra] & deps[rb]
-            deps[rd] = deps[ra] | deps[rb]
-            mul_in[rd] = mul_in[ra] | mul_in[rb]
-            scl_in[rd] = scl_in[ra] | scl_in[rb] | overlap
+            deps[rd] = set(deps[ins[2]])
+        elif op in ("ADD", "SUB", "MUL"):
+            deps[rd] = deps[ins[2]] | deps[ins[3]]
         elif op == "MULI":
-            ra, imm = ins[2], int(ins[3])
-            deps[rd], mul_in[rd] = set(deps[ra]), set(mul_in[ra])
-            scl_in[rd] = set(scl_in[ra]) | (set(deps[ra]) if abs(imm) > 1 else set())
-        elif op == "MUL":
-            ra, rb = ins[2], ins[3]
-            deps[rd] = deps[ra] | deps[rb]
-            mul_in[rd] = mul_in[ra] | mul_in[rb] | deps[ra] | deps[rb]
-            scl_in[rd] = scl_in[ra] | scl_in[rb]
+            deps[rd] = set() if int(ins[3]) == 0 else set(deps[ins[2]])
 
     edges = [(j, i) for i in range(8) for j in deps[i]]
     sccs = tarjan_scc(range(8), edges)
-    scc_id = {r: idx for idx, comp in enumerate(sccs) for r in comp}
 
-    for r in range(8):
-        cid = scc_id[r]
-        if any(scc_id[j] == cid for j in mul_in[r]) or any(scc_id[j] == cid for j in scl_in[r]):
-            return False, -1, written
-
+    # Topological SCC evaluation: reject any multi-register cycle (len > 1), and for each
+    # singleton register r track exact signed linear self-coefficient `coeff[x]` on initial r,
+    # nonlinearity flag `nonlin[x]`, and non-r polynomial degree `other_deg[x]` (-1 = exact 0).
+    # A scalar recurrence r' = c * r + p(k) is polynomial in k iff !nonlin[r] and c in {0, +1}.
     reg_deg = {r: 0 for r in range(8)}
     for comp in sccs:
         if len(comp) > 1:
@@ -223,48 +207,68 @@ def analyze_acyclic_mul_polynomiality(instrs: list[tuple]) -> tuple[bool, int, s
         r = comp[0]
         if r not in written:
             continue
-        cur_d = dict(reg_deg)
-        cur_d[r] = -1  # -1 = linear self-dependence on r; -2 = nonlinear/scaled dependence on r
-        self_added, rhs_deg = False, 0
+        coeff = {j: (1 if j == r else 0) for j in range(8)}
+        nonlin = {j: False for j in range(8)}
+        other_deg = {j: (-1 if j == r else reg_deg[j]) for j in range(8)}
+
         for ins in instrs:
             op, rd = ins[0], ins[1]
             if op == "MOVI":
-                cur_d[rd] = 0
+                coeff[rd] = 0
+                nonlin[rd] = False
+                other_deg[rd] = -1 if int(ins[2]) == 0 else 0
             elif op == "MOV":
-                cur_d[rd] = cur_d[ins[2]]
+                ra = ins[2]
+                coeff[rd], nonlin[rd], other_deg[rd] = coeff[ra], nonlin[ra], other_deg[ra]
             elif op == "ADDI":
-                cur_d[rd] = cur_d[ins[2]]
-                if rd == r and cur_d[ins[2]] == -1:
-                    self_added = True
-            elif op in ("ADD", "SUB"):
-                da, db = cur_d[ins[2]], cur_d[ins[3]]
-                if da == -2 or db == -2 or (da == -1 and db == -1):
-                    cur_d[rd] = -2
-                elif da == -1:
-                    cur_d[rd] = -1
-                    if rd == r:
-                        self_added, rhs_deg = True, max(rhs_deg, db)
-                elif db == -1:
-                    cur_d[rd] = -1
-                    if rd == r:
-                        self_added, rhs_deg = True, max(rhs_deg, da)
-                else:
-                    cur_d[rd] = max(da, db)
+                ra, imm = ins[2], int(ins[3])
+                coeff[rd], nonlin[rd] = coeff[ra], nonlin[ra]
+                other_deg[rd] = other_deg[ra] if imm == 0 else max(0, other_deg[ra])
+            elif op == "ADD":
+                ra, rb = ins[2], ins[3]
+                coeff[rd] = coeff[ra] + coeff[rb]
+                nonlin[rd] = nonlin[ra] or nonlin[rb]
+                other_deg[rd] = max(other_deg[ra], other_deg[rb])
+            elif op == "SUB":
+                ra, rb = ins[2], ins[3]
+                coeff[rd] = coeff[ra] - coeff[rb]
+                nonlin[rd] = nonlin[ra] or nonlin[rb]
+                other_deg[rd] = max(other_deg[ra], other_deg[rb])
             elif op == "MULI":
-                da, imm = cur_d[ins[2]], int(ins[3])
-                if da < 0 and abs(imm) > 1:
-                    cur_d[rd] = -2
+                ra, imm = ins[2], int(ins[3])
+                if imm == 0:
+                    coeff[rd], nonlin[rd], other_deg[rd] = 0, False, -1
                 else:
-                    cur_d[rd] = da
+                    coeff[rd] = coeff[ra] * imm
+                    nonlin[rd] = nonlin[ra]
+                    other_deg[rd] = other_deg[ra]
             elif op == "MUL":
-                da, db = cur_d[ins[2]], cur_d[ins[3]]
-                if da < 0 or db < 0:
-                    cur_d[rd] = -2
+                ra, rb = ins[2], ins[3]
+                if nonlin[ra] or nonlin[rb]:
+                    coeff[rd], nonlin[rd], other_deg[rd] = 0, True, 0
+                elif coeff[ra] != 0 and coeff[rb] != 0:
+                    coeff[rd], nonlin[rd], other_deg[rd] = 0, True, 0
+                elif coeff[ra] != 0:
+                    if other_deg[rb] < 0:
+                        coeff[rd], nonlin[rd], other_deg[rd] = 0, False, -1
+                    else:
+                        coeff[rd], nonlin[rd], other_deg[rd] = 0, True, 0
+                elif coeff[rb] != 0:
+                    if other_deg[ra] < 0:
+                        coeff[rd], nonlin[rd], other_deg[rd] = 0, False, -1
+                    else:
+                        coeff[rd], nonlin[rd], other_deg[rd] = 0, True, 0
                 else:
-                    cur_d[rd] = da + db
-        if cur_d[r] == -2:
+                    coeff[rd] = 0
+                    nonlin[rd] = False
+                    other_deg[rd] = -1 if (other_deg[ra] < 0 or other_deg[rb] < 0) else (other_deg[ra] + other_deg[rb])
+
+        if nonlin[r] or coeff[r] not in (0, 1):
             return False, -1, written
-        reg_deg[r] = (rhs_deg + 1) if self_added else max(0, cur_d[r])
+        if coeff[r] == 1:
+            reg_deg[r] = 0 if other_deg[r] < 0 else (other_deg[r] + 1)
+        else:
+            reg_deg[r] = max(0, other_deg[r])
     return True, max(reg_deg.values()), written
 
 
@@ -371,7 +375,12 @@ class RAMStreamingVirtualLayer:
         start_a, end_a = vm.regs[self.ptr_reg], vm.regs[self.limit_reg]
         target_end = end_a - 1
         N_warp = target_end - start_a
-        if N_warp < 2:
+        # Fail-closed bounds & alphabet guard: refuse wrap-around RAM access (`end_a > len(ram)`)
+        # or out-of-alphabet RAM values rather than truncating or raising KeyError.
+        if N_warp < 2 or start_a < 0 or end_a > len(vm.ram):
+            return None
+        ram_domain = set(vm.ram[0:end_a]) if end_a not in self.aligned_cache else set(vm.ram[start_a:target_end])
+        if any(any(v not in f["phi"] for v in ram_domain) for f in self.fibers):
             return None
 
         if end_a not in self.aligned_cache:
@@ -404,6 +413,15 @@ class RAMStreamingVirtualLayer:
 
         entry = self.aligned_cache[end_a]
         cs, trees = entry["cs"], entry["trees"]
+        # Validate any dirty-written RAM chunks stay within each fiber's lifted alphabet
+        if any(
+            v not in f["phi"]
+            for addr in vm.dirty_ram_writes[entry["dirty_cursor"] :]
+            if 0 <= addr < end_a
+            for v in (vm.ram[addr],)
+            for f in self.fibers
+        ):
+            return None
         first_c = (start_a + cs - 1) // cs
         last_c = target_end // cs
         out_regs = list(vm.regs)
@@ -766,16 +784,53 @@ class ChronoRosettaV2:
 
     def _outer_body_is_clean_rg(self, pc_outer: int, pc_back: int) -> bool:
         inner_pcs: set[int] = set()
+        inner_read_regs: set[int] = set()
         for ipc, sp in self.compiled_loops.items():
             if sp is not None and pc_outer < ipc < pc_back and sp["kind"] in ("POLY_ALGEBRA", "ACYCLIC_POLY"):
-                inner_pcs.update(p for p, _ in sp["b_ins"])
+                if sp["kind"] == "POLY_ALGEBRA":
+                    if any(f["algebra"] not in ("CONST", "Z_AFFINE", "GF2_BITWISE_AFFINE") for f in sp["fibers"]):
+                        return False
+                for p, ins in sp["b_ins"]:
+                    inner_pcs.add(p)
+                    op = ins[0]
+                    if op in ("MOV", "ADDI", "MULI", "ROL4_PAIR"):
+                        inner_read_regs.add(ins[2])
+                    elif op in ("ADD", "SUB", "MUL", "BLT", "BNE"):
+                        inner_read_regs.add(ins[2])
+                        inner_read_regs.add(ins[3])
+                    elif op in ("BLTI", "BEQI"):
+                        inner_read_regs.add(ins[1])
         if not inner_pcs:
             return False
+
+        # Strict polynomial-safe whitelist for outer instructions (rejects MOD256/MOD65536/MAX/MAXI/ANDI/XOR/FSM12/MULI!)
+        outer_poly_ins: list[tuple] = []
+        rol_regs: set[int] = set()
+        poly_reads: set[int] = set()
         for pc in range(pc_outer, pc_back):
             if pc in inner_pcs:
                 continue
-            op = self.vm.prog[pc][0]
-            if op in ("STORE", "LOAD", "MUL", "BLT", "BLTI", "BNE", "BEQI", "JMP", "HALT"):
+            ins = self.vm.prog[pc]
+            op = ins[0]
+            if op == "ROL4_PAIR":
+                if ins[1] != ins[2]:
+                    return False
+                rol_regs.add(ins[1])
+            elif op in ("MOV", "MOVI", "ADD", "SUB", "ADDI"):
+                outer_poly_ins.append(ins)
+                if op in ("MOV", "ADDI"):
+                    poly_reads.add(ins[2])
+                elif op in ("ADD", "SUB"):
+                    poly_reads.add(ins[2])
+                    poly_reads.add(ins[3])
+            else:
+                return False
+        # Periodic ROL4_PAIR registers must stay decoupled from polynomial registers
+        if rol_regs & (poly_reads | inner_read_regs):
+            return False
+        if outer_poly_ins:
+            ok_poly, _, _ = analyze_acyclic_mul_polynomiality(outer_poly_ins)
+            if not ok_poly:
                 return False
         return True
 
@@ -833,22 +888,24 @@ class ChronoRosettaV2:
                         cur_r = list(tmp.regs)
                         seq.append(cur_r)
                     ng = [newton_gregory_coeffs([seq[t][r] for t in range(deg + 3)]) for r in range(8)]
-                    assert all(ng[r][deg + 1] == 0 and ng[r][deg + 2] == 0 for r in range(8))
-                    eval_ng = lambda k: [eval_newton_gregory(ng[r][: deg + 1], k) for r in range(8)]
-                    k_flip = self._solve_horizon(eval_ng, spec["b_ins"], spec["b_brs"])
-                    if k_flip is not None and k_flip >= 2:
-                        self.vm.regs = eval_ng(k_flip)
-                        self.vm.cycles += k_flip * spec["block_cycles"]
-                        self.total_cycles_warped += k_flip * spec["block_cycles"]
-                        self.warp_log.append(
-                            {"pc_hdr": pc_now, "tier": f"ACYCLIC_MUL_POLY(deg={deg})", "k_warped": k_flip}
-                        )
-                        trace_pcs.clear()
-                        trace_ins.clear()
-                        trace_brs.clear()
-                        self.vm.step_instr()
-                        micro_steps += 1
-                        continue
+                    if not all(ng[r][deg + 1] == 0 and ng[r][deg + 2] == 0 for r in range(8)):
+                        self.compiled_loops[pc_now] = None
+                    else:
+                        eval_ng = lambda k: [eval_newton_gregory(ng[r][: deg + 1], k) for r in range(8)]
+                        k_flip = self._solve_horizon(eval_ng, spec["b_ins"], spec["b_brs"])
+                        if k_flip is not None and k_flip >= 2:
+                            self.vm.regs = eval_ng(k_flip)
+                            self.vm.cycles += k_flip * spec["block_cycles"]
+                            self.total_cycles_warped += k_flip * spec["block_cycles"]
+                            self.warp_log.append(
+                                {"pc_hdr": pc_now, "tier": f"ACYCLIC_MUL_POLY(deg={deg})", "k_warped": k_flip}
+                            )
+                            trace_pcs.clear()
+                            trace_ins.clear()
+                            trace_brs.clear()
+                            self.vm.step_instr()
+                            micro_steps += 1
+                            continue
 
             # Recursive Scale-2 RG Outer Loop Dispatch (Statically Certified!)
             if pc_now in outer_meta and len(outer_hist[pc_now]) >= 7:

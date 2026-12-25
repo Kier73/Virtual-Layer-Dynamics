@@ -779,47 +779,59 @@ def _check_atomic_rewrite_rule(rule_id: str, lhs: Mapping[str, Any], rhs: Mappin
                 return True
 
         elif rule_id == "q16_ternary_mul_pos" and lop == "q16_mul_const":
+            w_raw = lpar.get("weight_q16")
             if (
                 len(largs) == 1
-                and int(lpar.get("weight_q16", 0)) == 65536
+                and type(w_raw) is int
+                and w_raw == 65536
                 and independent_canonical_bytes(largs[0]) == independent_canonical_bytes(right)
             ):
                 return True
 
         elif rule_id == "q16_ternary_mul_neg" and lop == "q16_mul_const" and rop == "q16_neg":
+            w_raw = lpar.get("weight_q16")
             if (
                 len(largs) == 1
                 and len(rargs) == 1
-                and int(lpar.get("weight_q16", 0)) == -65536
+                and type(w_raw) is int
+                and w_raw == -65536
                 and independent_canonical_bytes(largs[0]) == independent_canonical_bytes(rargs[0])
             ):
                 return True
 
         elif rule_id == "q16_ternary_mul_zero" and lop == "q16_mul_const" and rop == "q16_const":
+            w_raw = lpar.get("weight_q16")
+            v_raw = rpar.get("value_q16")
             if (
                 len(largs) == 1
                 and len(rargs) == 0
-                and int(lpar.get("weight_q16", 1)) == 0
-                and int(rpar.get("value_q16", 1)) == 0
+                and type(w_raw) is int
+                and type(v_raw) is int
+                and w_raw == 0
+                and v_raw == 0
             ):
                 return True
 
         elif rule_id == "q16_add_zero_right" and lop == "q16_add":
+            v1_raw = dict(largs[1].get("params", {})).get("value_q16") if (len(largs) == 2 and isinstance(largs[1], Mapping)) else None
             if (
                 len(largs) == 2
                 and isinstance(largs[1], Mapping)
                 and str(largs[1].get("op", "")) == "q16_const"
-                and int(dict(largs[1].get("params", {})).get("value_q16", -1)) == 0
+                and type(v1_raw) is int
+                and v1_raw == 0
                 and independent_canonical_bytes(largs[0]) == independent_canonical_bytes(right)
             ):
                 return True
 
         elif rule_id == "q16_add_zero_left" and lop == "q16_add":
+            v0_raw = dict(largs[0].get("params", {})).get("value_q16") if (len(largs) == 2 and isinstance(largs[0], Mapping)) else None
             if (
                 len(largs) == 2
                 and isinstance(largs[0], Mapping)
                 and str(largs[0].get("op", "")) == "q16_const"
-                and int(dict(largs[0].get("params", {})).get("value_q16", -1)) == 0
+                and type(v0_raw) is int
+                and v0_raw == 0
                 and independent_canonical_bytes(largs[1]) == independent_canonical_bytes(right)
             ):
                 return True

@@ -438,9 +438,53 @@ def test_chrono_rosetta_v2_all_four_gates_and_sub_doubling_refusal() -> None:
     sr_c = ChronoRosettaV2(ChronoVMv2(p_cyc), warmup_iters=6).run_accelerated()
     assert sr_c["cycles_warped"] == 0 and gt_c["regs"] == sr_c["regs"] and gt_c["cycles"] == sr_c["total_cycles"]
 
-    # Hardening test: SUB-based doubling (`tmp = 0 - x; x = x - tmp` = `2x`) MUST be refused!
+    # Hardening test: SUB-based doubling (`tmp = 0 - x; x = x - tmp` = `2x`) AND
+    # oscillating negation (`MULI r, r, -1` and `SUB r, 0, r`) MUST all be refused!
     ok_sub, _, _ = analyze_acyclic_mul_polynomiality([("MOVI", 2, 0), ("SUB", 3, 2, 1), ("SUB", 1, 1, 3)])
     assert ok_sub is False
+    ok_neg_muli, _, _ = analyze_acyclic_mul_polynomiality([("MULI", 0, 0, -1), ("ADDI", 1, 1, 1)])
+    assert ok_neg_muli is False
+    ok_neg_sub, _, _ = analyze_acyclic_mul_polynomiality([("MOVI", 1, 0), ("SUB", 0, 1, 0), ("MUL", 2, 0, 0)])
+    assert ok_neg_sub is False
+
+    # End-to-end execution of (-1)^k oscillating loop MUST match brute-force with 0 crash
+    prog_neg = [
+        ("MOVI", 0, 1), ("MOVI", 1, 0), ("MOVI", 2, 50),
+        ("MULI", 0, 0, -1), ("ADDI", 1, 1, 1), ("BLT", 1, 2, 3), ("HALT",),
+    ]
+    bf_neg = ChronoVMv2(prog_neg).run_brute_force()
+    acc_neg = ChronoRosettaV2(ChronoVMv2(prog_neg)).run_accelerated()
+    assert bf_neg["regs"] == acc_neg["regs"] and bf_neg["cycles"] == acc_neg["total_cycles"]
+
+    # Hardening test: Outer loop with delayed MOD256 wrap MUST NOT silently miscompute via Scale-2 RG!
+    prog_outer_mod = [
+        ("MOVI", 0, 0), ("MOVI", 1, 60), ("MOVI", 2, 0), ("MOVI", 3, 0),
+        ("MOVI", 4, 0), ("ADDI", 5, 0, 10),
+        ("ADD", 2, 2, 4), ("ADDI", 4, 4, 1), ("BLT", 4, 5, 6),
+        ("ADDI", 3, 3, 10), ("MOD256", 3, 3), ("ADD", 7, 7, 3),
+        ("ADDI", 0, 0, 1), ("BLT", 0, 1, 4), ("HALT",),
+    ]
+    bf_om = ChronoVMv2(prog_outer_mod).run_brute_force()
+    acc_om = ChronoRosettaV2(ChronoVMv2(prog_outer_mod)).run_accelerated()
+    assert bf_om["regs"] == acc_om["regs"] and bf_om["cycles"] == acc_om["total_cycles"]
+
+    # Hardening test: RAM wrap (end_a > len(ram)) and out-of-alphabet RAM values (> 15) MUST match brute-force
+    prog_ram_wrap = [
+        ("MOVI", 0, 0), ("MOVI", 1, 80),
+        ("LOAD", 2, 0), ("ADD", 3, 3, 2), ("MOD65536", 3, 3), ("ADDI", 0, 0, 1), ("BLT", 0, 1, 2), ("HALT",),
+    ]
+    ram_64 = [(i * 3) % 16 for i in range(64)]
+    bf_rw = ChronoVMv2(prog_ram_wrap, ram_init=ram_64).run_brute_force()
+    acc_rw = ChronoRosettaV2(ChronoVMv2(prog_ram_wrap, ram_init=ram_64)).run_accelerated()
+    assert bf_rw["regs"] == acc_rw["regs"] and bf_rw["cycles"] == acc_rw["total_cycles"]
+
+    prog_ram_big = [
+        ("MOVI", 0, 0), ("MOVI", 1, 50),
+        ("LOAD", 2, 0), ("ADD", 3, 3, 2), ("MOD65536", 3, 3), ("ADDI", 0, 0, 1), ("BLT", 0, 1, 2), ("HALT",),
+    ]
+    bf_rb = ChronoVMv2(prog_ram_big, ram_init=[20] * 64).run_brute_force()
+    acc_rb = ChronoRosettaV2(ChronoVMv2(prog_ram_big, ram_init=[20] * 64)).run_accelerated()
+    assert bf_rb["regs"] == acc_rb["regs"] and bf_rb["cycles"] == acc_rb["total_cycles"]
 
     # Gate 3: 2-Pass RAM-Streaming LOAD + Live STORE Edit -> Aligned Incremental Segment Tree
     rng = np.random.default_rng(4242)
@@ -488,3 +532,12 @@ def test_proof_producing_egraph_q16_zero_mul_and_standalone_audit() -> None:
     assert len(steps) >= 4
     verdict = verify_rewrite_proof_chain_standalone(src.to_dict(), best.to_dict(), [s.to_dict() for s in steps])
     assert verdict["status"] == "VERIFIED"
+
+    # Strict zero-float guard in standalone audit: float weight_q16=0.0 MUST be rejected
+    from vld.compiler import RewriteProofStep
+    from vld.independent_audit import IndependentAuditError
+    bad_src = IntentExpr("q16_mul_const", (x0,), {"weight_q16": 0.0})
+    bad_tgt = IntentExpr("q16_const", (), {"value_q16": 0})
+    bad_step = RewriteProofStep(0, "q16_ternary_mul_zero", bad_src.to_dict(), bad_tgt.to_dict())
+    with pytest.raises(IndependentAuditError):
+        verify_rewrite_proof_chain_standalone(bad_src.to_dict(), bad_tgt.to_dict(), [bad_step.to_dict()])
