@@ -469,13 +469,47 @@ class ProofProducingEGraph:
                         if self.union_with_rule(expr, ranged, "internet_range_slice"):
                             round_delta += 1
 
-                # 7. Congruence propagation on single-child rewrites
+                # 6b. Zero-Float Q16.16 Ternary Multiplier Folding & ReLU Optimization (OPP_10)
+                elif op == "q16_mul_const" and len(expr.args) == 1:
+                    w = int(par.get("weight_q16", 0))
+                    if w == 65536:
+                        if self.union_with_rule(expr, expr.args[0], "q16_ternary_mul_pos"):
+                            round_delta += 1
+                    elif w == -65536:
+                        negated = IntentExpr("q16_neg", (expr.args[0],), {})
+                        if self.union_with_rule(expr, negated, "q16_ternary_mul_neg"):
+                            round_delta += 1
+                    elif w == 0:
+                        zero_e = IntentExpr("q16_const", (), {"value_q16": 0})
+                        if self.union_with_rule(expr, zero_e, "q16_ternary_mul_zero"):
+                            round_delta += 1
+
+                elif op == "q16_add" and len(expr.args) == 2:
+                    a0, a1 = expr.args[0], expr.args[1]
+                    if a1.op == "q16_const" and int(a1.params.get("value_q16", -1)) == 0:
+                        if self.union_with_rule(expr, a0, "q16_add_zero_right"):
+                            round_delta += 1
+                    if a0.op == "q16_const" and int(a0.params.get("value_q16", -1)) == 0:
+                        if self.union_with_rule(expr, a1, "q16_add_zero_left"):
+                            round_delta += 1
+
+                elif op == "q16_relu" and len(expr.args) == 1 and expr.args[0].op == "q16_relu":
+                    if self.union_with_rule(expr, expr.args[0], "q16_relu_idempotent"):
+                        round_delta += 1
+
+                # 7. Congruence propagation on single-child rewrites (non-expanding, bounded depth)
+                def _ast_size(e: IntentExpr) -> int:
+                    return 1 + sum(_ast_size(ch) for ch in e.args)
+
                 for idx, child in enumerate(expr.args):
                     c_dg = child.expr_digest
+                    c_sz = _ast_size(child)
                     for nbr_dg, sub_rule in list(self._proof_adj.get(c_dg, ())):
-                        if ":" in sub_rule:
+                        if sub_rule.count(":") >= 4:
                             continue
                         nbr_expr = self._expr_by_digest[nbr_dg]
+                        if _ast_size(nbr_expr) > c_sz:
+                            continue
                         new_args = list(expr.args)
                         new_args[idx] = nbr_expr
                         lifted = IntentExpr(expr.op, tuple(new_args), dict(expr.params))

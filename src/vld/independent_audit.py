@@ -778,6 +778,61 @@ def _check_atomic_rewrite_rule(rule_id: str, lhs: Mapping[str, Any], rhs: Mappin
             ):
                 return True
 
+        elif rule_id == "q16_ternary_mul_pos" and lop == "q16_mul_const":
+            if (
+                len(largs) == 1
+                and int(lpar.get("weight_q16", 0)) == 65536
+                and independent_canonical_bytes(largs[0]) == independent_canonical_bytes(right)
+            ):
+                return True
+
+        elif rule_id == "q16_ternary_mul_neg" and lop == "q16_mul_const" and rop == "q16_neg":
+            if (
+                len(largs) == 1
+                and len(rargs) == 1
+                and int(lpar.get("weight_q16", 0)) == -65536
+                and independent_canonical_bytes(largs[0]) == independent_canonical_bytes(rargs[0])
+            ):
+                return True
+
+        elif rule_id == "q16_ternary_mul_zero" and lop == "q16_mul_const" and rop == "q16_const":
+            if (
+                len(largs) == 1
+                and len(rargs) == 0
+                and int(lpar.get("weight_q16", 1)) == 0
+                and int(rpar.get("value_q16", 1)) == 0
+            ):
+                return True
+
+        elif rule_id == "q16_add_zero_right" and lop == "q16_add":
+            if (
+                len(largs) == 2
+                and isinstance(largs[1], Mapping)
+                and str(largs[1].get("op", "")) == "q16_const"
+                and int(dict(largs[1].get("params", {})).get("value_q16", -1)) == 0
+                and independent_canonical_bytes(largs[0]) == independent_canonical_bytes(right)
+            ):
+                return True
+
+        elif rule_id == "q16_add_zero_left" and lop == "q16_add":
+            if (
+                len(largs) == 2
+                and isinstance(largs[0], Mapping)
+                and str(largs[0].get("op", "")) == "q16_const"
+                and int(dict(largs[0].get("params", {})).get("value_q16", -1)) == 0
+                and independent_canonical_bytes(largs[1]) == independent_canonical_bytes(right)
+            ):
+                return True
+
+        elif rule_id == "q16_relu_idempotent" and lop == "q16_relu":
+            if (
+                len(largs) == 1
+                and isinstance(largs[0], Mapping)
+                and str(largs[0].get("op", "")) == "q16_relu"
+                and independent_canonical_bytes(largs[0]) == independent_canonical_bytes(right)
+            ):
+                return True
+
         elif rule_id.startswith("congruence:") and lop == rop and independent_canonical_bytes(lpar) == independent_canonical_bytes(rpar):
             sub_rule = rule_id.split(":", 1)[1]
             if len(largs) == len(rargs) and len(largs) >= 1:
