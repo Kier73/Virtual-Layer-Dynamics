@@ -25,8 +25,12 @@ import sys
 from fractions import Fraction
 from pathlib import Path
 
-import numpy as np
 import pytest
+
+# ChronoVL is an optional numerical test family. Keep the default package and
+# stdlib-only CI genuinely dependency-free; accelerated CI installs [numerics].
+np = pytest.importorskip("numpy", reason="ChronoVL tests require the optional numerics extra")
+pytest.importorskip("sympy", reason="ChronoVL tests require the optional numerics extra")
 
 VLD_SRC = Path(__file__).resolve().parents[1] / "src"
 if str(VLD_SRC) not in sys.path:
