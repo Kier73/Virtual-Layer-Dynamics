@@ -21,8 +21,8 @@ Tests:
 """
 from __future__ import annotations
 
-from fractions import Fraction
 import sys
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
@@ -49,7 +49,6 @@ from vld.chronovl import (
 )
 from vld.compiler import IntentExpr, ProofProducingEGraph
 from vld.independent_audit import verify_rewrite_proof_chain_standalone
-
 
 # ==============================================================================
 # 1. Poly-Algebraic Time-Warp + Kronecker Guard + Passive FileVisor Discovery
@@ -122,7 +121,7 @@ def test_pillar1_poly_algebra_active_passive_and_kronecker_guard() -> None:
     assert safe_e is False
 
     mach = _HeterogeneousScrambledMachine(seed=73)
-    _, fibers, (X_obs, Y_obs) = discover_virtual_layers(mach, n_probes=10, n_bursts=35, burst_len=3, seed=73)
+    _, fibers, (_x_obs, _y_obs) = discover_virtual_layers(mach, n_probes=10, n_bursts=35, burst_len=3, seed=73)
     algs = {f["algebra"] for f in fibers}
     assert {"Z_AFFINE", "Z_256_AFFINE", "GF2_BITWISE_AFFINE", "TROPICAL_MAX_PLUS"}.issubset(algs)
     trop_f = next(f for f in fibers if f["algebra"] == "TROPICAL_MAX_PLUS")

@@ -12,9 +12,10 @@ Hardening improvement over initial Agent Improv draft:
 """
 from __future__ import annotations
 
-from collections import defaultdict
 import math
 import time
+from collections import defaultdict
+
 import numpy as np
 
 from .poly_algebra import (
@@ -35,7 +36,6 @@ from .poly_algebra import (
     unpack_channels_to_bits,
     z2k_fit_affine_exact,
 )
-
 
 # ==============================================================================
 # 1. BYTECODE VM WITH FILEVISOR RAM WRITE-BARRIER
@@ -244,9 +244,7 @@ def analyze_acyclic_mul_polynomiality(instrs: list[tuple]) -> tuple[bool, int, s
                     other_deg[rd] = other_deg[ra]
             elif op == "MUL":
                 ra, rb = ins[2], ins[3]
-                if nonlin[ra] or nonlin[rb]:
-                    coeff[rd], nonlin[rd], other_deg[rd] = 0, True, 0
-                elif coeff[ra] != 0 and coeff[rb] != 0:
+                if nonlin[ra] or nonlin[rb] or (coeff[ra] != 0 and coeff[rb] != 0):
                     coeff[rd], nonlin[rd], other_deg[rd] = 0, True, 0
                 elif coeff[ra] != 0:
                     if other_deg[rb] < 0:
@@ -282,7 +280,7 @@ class MonoidEl:
         self.kind, self.data = kind, data
 
     @staticmethod
-    def compose(r: "MonoidEl", l: "MonoidEl") -> "MonoidEl":
+    def compose(r: MonoidEl, l: MonoidEl) -> MonoidEl:
         if r.kind == "FSM":
             return MonoidEl("FSM", monoid_compose(r.data, l.data))
         if r.kind == "AFF_MOD":
@@ -467,7 +465,7 @@ class ChronoRosettaV2:
         if ins_b[0] != "BLT" or not warm_taken or int(ins_b[3]) != pc_hdr:
             return None
         ptr_reg, lim_reg = ins_b[1], ins_b[2]
-        load_ins = [ins for _, ins in b_ins if ins[0] == "LOAD"][0]
+        load_ins = next(ins for _, ins in b_ins if ins[0] == "LOAD")
         val_reg, load_ptr = load_ins[1], load_ins[2]
         if load_ptr != ptr_reg:
             return None
@@ -761,13 +759,19 @@ class ChronoRosettaV2:
         for _, ins_b, warm_taken, step_pos in b_brs:
             op = ins_b[0]
 
-            def eval_diff(k: int) -> int:
+            def eval_diff(
+                k: int,
+                *,
+                _step_pos: int = step_pos,
+                _ins_b: tuple = ins_b,
+                _op: str = op,
+            ) -> int:
                 tmp = ChronoVMv2(self.vm.prog, init_regs=eval_regs_fn(k))
                 tmp.pc = b_ins[0][0]
-                for _ in range(step_pos):
+                for _ in range(_step_pos):
                     tmp.step_instr()
-                return int(tmp.regs[ins_b[1]]) - (
-                    int(ins_b[2]) if op in ("BLTI", "BEQI") else int(tmp.regs[ins_b[2]])
+                return int(tmp.regs[_ins_b[1]]) - (
+                    int(_ins_b[2]) if _op in ("BLTI", "BEQI") else int(tmp.regs[_ins_b[2]])
                 )
 
             d0, d1, d2 = eval_diff(0), eval_diff(1), eval_diff(2)
@@ -787,9 +791,10 @@ class ChronoRosettaV2:
         inner_read_regs: set[int] = set()
         for ipc, sp in self.compiled_loops.items():
             if sp is not None and pc_outer < ipc < pc_back and sp["kind"] in ("POLY_ALGEBRA", "ACYCLIC_POLY"):
-                if sp["kind"] == "POLY_ALGEBRA":
-                    if any(f["algebra"] not in ("CONST", "Z_AFFINE", "GF2_BITWISE_AFFINE") for f in sp["fibers"]):
-                        return False
+                if sp["kind"] == "POLY_ALGEBRA" and any(
+                    f["algebra"] not in ("CONST", "Z_AFFINE", "GF2_BITWISE_AFFINE") for f in sp["fibers"]
+                ):
+                    return False
                 for p, ins in sp["b_ins"]:
                     inner_pcs.add(p)
                     op = ins[0]
@@ -865,7 +870,9 @@ class ChronoRosettaV2:
                         continue
                 elif kind == "POLY_ALGEBRA":
                     k_flip = self._solve_horizon(
-                        lambda k: self._eval_poly_algebra(spec, self.vm.regs, k), spec["b_ins"], spec["b_brs"]
+                        lambda k, _spec=spec: self._eval_poly_algebra(_spec, self.vm.regs, k),
+                        spec["b_ins"],
+                        spec["b_brs"],
                     )
                     if k_flip is not None and k_flip >= 2:
                         self.vm.regs = self._eval_poly_algebra(spec, self.vm.regs, k_flip)
@@ -891,7 +898,8 @@ class ChronoRosettaV2:
                     if not all(ng[r][deg + 1] == 0 and ng[r][deg + 2] == 0 for r in range(8)):
                         self.compiled_loops[pc_now] = None
                     else:
-                        eval_ng = lambda k: [eval_newton_gregory(ng[r][: deg + 1], k) for r in range(8)]
+                        def eval_ng(k: int, _ng: list[list[int]] = ng, _deg: int = deg) -> list[int]:
+                            return [eval_newton_gregory(_ng[r][: _deg + 1], k) for r in range(8)]
                         k_flip = self._solve_horizon(eval_ng, spec["b_ins"], spec["b_brs"])
                         if k_flip is not None and k_flip >= 2:
                             self.vm.regs = eval_ng(k_flip)

@@ -15,12 +15,13 @@ independently verify:
 
 from __future__ import annotations
 
-from fractions import Fraction
 import hashlib
 import hmac
 import json
 import math
-from typing import Any, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from fractions import Fraction
+from typing import Any
 
 GENESIS_DIGEST = "0" * 64
 
@@ -120,7 +121,7 @@ def ed25519_verify_standalone(public_key_hex: str, message: bytes, signature_hex
         return ((lhs[0] * rhs[2] - rhs[0] * lhs[2]) % _ED_P == 0) and (
             (lhs[1] * rhs[2] - rhs[1] * lhs[2]) % _ED_P == 0
         )
-    except Exception:
+    except (IndependentAuditError, ValueError, TypeError, OverflowError):
         return False
 
 
@@ -210,7 +211,7 @@ def verify_quorum_certificate_standalone(
     member_public_keys: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     r"""Independently verify a `vld.quorum-certificate.v1` dictionary ($2q > N$ strict majority + HMAC or Ed25519)."""
-    members_sorted = sorted(set(str(m) for m in member_ids))
+    members_sorted = sorted({str(m) for m in member_ids})
     n_total = len(members_sorted)
     if n_total == 0 or len(members_sorted) != len(member_ids):
         raise IndependentAuditError("Invalid or duplicate quorum membership list.")
@@ -225,7 +226,7 @@ def verify_quorum_certificate_standalone(
     cert_pub_keys: dict[str, str] | None = None
     if sig_scheme == "ed25519-rfc8032":
         raw_pks = mem_doc.get("member_public_keys")
-        if not isinstance(raw_pks, Mapping) or sorted(str(k) for k in raw_pks.keys()) != members_sorted:
+        if not isinstance(raw_pks, Mapping) or sorted(str(k) for k in raw_pks) != members_sorted:
             raise IndependentAuditError("Ed25519 quorum certificate missing complete member_public_keys.")
         cert_pub_keys = {str(k): str(raw_pks[k]) for k in members_sorted}
         if member_public_keys is not None:
@@ -427,7 +428,7 @@ def verify_continuity_receipt_chain_standalone(
             m_ids = (
                 quorum_member_ids
                 if quorum_member_ids is not None
-                else sorted(str(k) for k in (quorum_member_public_keys or {}).keys())
+                else sorted(str(k) for k in (quorum_member_public_keys or {}))
             )
             verify_quorum_certificate_standalone(
                 q_cert,
@@ -550,7 +551,7 @@ def verify_snc_1d_capsule_standalone(capsule: Mapping[str, Any]) -> dict[str, An
             raise IndependentAuditError("Inconsistent output arity in 1D SNC source_atlas.")
         affs = [(Fraction(pair[0]), Fraction(pair[1])) for pair in raw_aff]
         if parsed_regions:
-            prev_l, prev_r, prev_affs = parsed_regions[-1]
+            _prev_l, prev_r, prev_affs = parsed_regions[-1]
             if prev_r != l_val:
                 raise IndependentAuditError("Gap or overlap between adjacent 1D SNC atlas intervals.")
             assert l_val is not None

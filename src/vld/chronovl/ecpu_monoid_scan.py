@@ -20,7 +20,7 @@ class MonoidElement:
         self.kind, self.data = kind, data
 
     @staticmethod
-    def compose(right: "MonoidElement", left: "MonoidElement") -> "MonoidElement":
+    def compose(right: MonoidElement, left: MonoidElement) -> MonoidElement:
         k = right.kind
         if k == "FSM":
             return MonoidElement("FSM", monoid_compose(right.data, left.data))

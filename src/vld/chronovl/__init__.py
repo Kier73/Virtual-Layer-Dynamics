@@ -16,6 +16,18 @@ Unifies exact zero-float dynamical renormalization inside `Virtual-Layer-Dynamic
     statically certified Acyclic-MUL Polynomial Koopman + Recursive Scale-2 RG +
     RAM-streaming Aligned E-CPU Monoid Segment Tree with FileVisor write-barrier).
 """
+from .bisim_navigator import VirtualLayerNavigator
+from .chrono_rosetta_v2 import (
+    AlignedMonoidSegmentTree,
+    ChronoRosettaV2,
+    ChronoVMv2,
+    RAMStreamingVirtualLayer,
+    analyze_acyclic_mul_polynomiality,
+    eval_newton_gregory,
+    newton_gregory_coeffs,
+)
+from .ecpu_monoid_scan import ECPUMonoidCompiler, MonoidElement, MonoidSegmentTree
+from .poincare_smatrix import PoincareSMatrixEngine
 from .poly_algebra import (
     NEG_INF,
     check_spectral_bit_bound,
@@ -33,21 +45,10 @@ from .poly_algebra import (
     tropical_karp_eigenvalue,
     z2k_fit_affine_exact,
 )
-from .poincare_smatrix import PoincareSMatrixEngine
 from .rule110_ether import EtherCrystalRenormalizer, rule110_step_ring
-from .bisim_navigator import VirtualLayerNavigator
-from .ecpu_monoid_scan import ECPUMonoidCompiler, MonoidElement, MonoidSegmentTree
-from .chrono_rosetta_v2 import (
-    AlignedMonoidSegmentTree,
-    ChronoRosettaV2,
-    ChronoVMv2,
-    RAMStreamingVirtualLayer,
-    analyze_acyclic_mul_polynomiality,
-    eval_newton_gregory,
-    newton_gregory_coeffs,
-)
 
 __all__ = [
+    "NEG_INF",
     "AlignedMonoidSegmentTree",
     "ChronoRosettaV2",
     "ChronoVMv2",
@@ -55,7 +56,6 @@ __all__ = [
     "EtherCrystalRenormalizer",
     "MonoidElement",
     "MonoidSegmentTree",
-    "NEG_INF",
     "PoincareSMatrixEngine",
     "RAMStreamingVirtualLayer",
     "VirtualLayerNavigator",

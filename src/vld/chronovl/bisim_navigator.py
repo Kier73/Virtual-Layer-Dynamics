@@ -3,8 +3,9 @@
 """
 from __future__ import annotations
 
-from collections import defaultdict, deque
 import heapq
+from collections import defaultdict, deque
+
 import numpy as np
 
 from .poly_algebra import exact_z_nullspace, gf2_nullspace, unpack_channels_to_bits

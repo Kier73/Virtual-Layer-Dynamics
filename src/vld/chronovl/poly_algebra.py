@@ -7,6 +7,7 @@ Tropical (max, +) (Cuninghame-Green Residuation + Karp Eigenvalue), and Non-Abel
 from __future__ import annotations
 
 from fractions import Fraction
+
 import numpy as np
 import sympy as sp
 
@@ -716,7 +717,13 @@ def time_warp_state(fibers: list[dict], s0: list[int], T: int) -> list[int]:
             states = f["states"]
             s_idx = {st: i for i, st in enumerate(states)}
             tbl = f["table"]
-            smap = lambda drv: tuple(s_idx[tbl[(st, drv)]] for st in states)
+            def smap(
+                drv: tuple[int, ...],
+                _s_idx: dict[tuple[int, ...], int] = s_idx,
+                _tbl: dict[tuple[tuple[int, ...], tuple[int, ...]], tuple[int, ...]] = tbl,
+                _states: list[tuple[int, ...]] = states,
+            ) -> tuple[int, ...]:
+                return tuple(_s_idx[_tbl[(st, drv)]] for st in _states)
             cur_st = s_idx[tuple(x0)]
             if T <= pre:
                 for k in range(T):
