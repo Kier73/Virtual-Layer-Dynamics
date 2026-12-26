@@ -377,11 +377,11 @@ class RAMStreamingVirtualLayer:
         # or out-of-alphabet RAM values rather than truncating or raising KeyError.
         if N_warp < 2 or start_a < 0 or end_a > len(vm.ram):
             return None
-        ram_domain = set(vm.ram[0:end_a]) if end_a not in self.aligned_cache else set(vm.ram[start_a:target_end])
-        if any(any(v not in f["phi"] for v in ram_domain) for f in self.fibers):
-            return None
 
         if end_a not in self.aligned_cache:
+            ram_domain = set(vm.ram[0:end_a])
+            if any(any(v not in f["phi"] for v in ram_domain) for f in self.fibers):
+                return None
             cs = max(1, (end_a + self.n_workers - 1) // self.n_workers)
             n_chunks = (end_a + cs - 1) // cs
             chunks = [vm.ram[p * cs : min(end_a, (p + 1) * cs)] for p in range(n_chunks)]
@@ -398,6 +398,13 @@ class RAMStreamingVirtualLayer:
             cs, trees = entry["cs"], entry["trees"]
             new_writes = vm.dirty_ram_writes[entry["dirty_cursor"] :]
             dirty_chunks = sorted({addr // cs for addr in new_writes if 0 <= addr < end_a})
+            # Fail-closed alphabet validation BEFORE updating leaves or advancing dirty_cursor:
+            # validate both the requested execution slice AND every dirty chunk that will be reduced.
+            domain_to_check = set(vm.ram[start_a:target_end])
+            for p_idx in dirty_chunks:
+                domain_to_check.update(vm.ram[p_idx * cs : min(end_a, (p_idx + 1) * cs)])
+            if any(any(v not in f["phi"] for v in domain_to_check) for f in self.fibers):
+                return None
             merges = 0
             for p_idx in dirty_chunks:
                 ch = vm.ram[p_idx * cs : min(end_a, (p_idx + 1) * cs)]
@@ -411,15 +418,6 @@ class RAMStreamingVirtualLayer:
 
         entry = self.aligned_cache[end_a]
         cs, trees = entry["cs"], entry["trees"]
-        # Validate any dirty-written RAM chunks stay within each fiber's lifted alphabet
-        if any(
-            v not in f["phi"]
-            for addr in vm.dirty_ram_writes[entry["dirty_cursor"] :]
-            if 0 <= addr < end_a
-            for v in (vm.ram[addr],)
-            for f in self.fibers
-        ):
-            return None
         first_c = (start_a + cs - 1) // cs
         last_c = target_end // cs
         out_regs = list(vm.regs)
@@ -754,34 +752,117 @@ class ChronoRosettaV2:
                 out[ch] = v
         return out
 
-    def _solve_horizon(self, eval_regs_fn, b_ins, b_brs) -> int | None:
+    def _solve_horizon(self, eval_regs_fn, spec: dict) -> int | None:
+        b_ins = spec["b_ins"]
+        b_brs = spec["b_brs"]
+        kind = spec["kind"]
+        reg_to_fiber = (
+            {ch: f for f in spec["fibers"] for ch in f["comp"]}
+            if kind == "POLY_ALGEBRA"
+            else {}
+        )
         horizons: list[int] = []
-        for _, ins_b, warm_taken, step_pos in b_brs:
+        for pc_b, ins_b, warm_taken, step_pos in b_brs:
             op = ins_b[0]
+            if op not in ("BLT", "BLTI", "BEQI"):
+                return None
+
+            # Backward dependency cone of branch operands through prefix b_ins[:step_pos].
+            live: set[int] = {ins_b[1]} if op in ("BLTI", "BEQI") else {ins_b[1], ins_b[2]}
+            allowed_prefix_ops = (
+                {"MOV", "MOVI", "ADD", "SUB", "ADDI"}
+                if kind == "POLY_ALGEBRA"
+                else {"MOV", "MOVI", "ADD", "SUB", "ADDI", "MUL", "MULI"}
+            )
+            for _, p_ins in reversed(b_ins[:step_pos]):
+                p_op = p_ins[0]
+                if p_op in ("BLT", "BLTI", "BNE", "BEQI", "JMP", "HALT"):
+                    continue
+                rd = p_ins[1]
+                if rd in live:
+                    if p_op not in allowed_prefix_ops:
+                        return None
+                    live.remove(rd)
+                    if p_op in ("MOV", "ADDI", "MULI"):
+                        live.add(p_ins[2])
+                    elif p_op in ("ADD", "SUB", "MUL"):
+                        live.add(p_ins[2])
+                        live.add(p_ins[3])
+
+            # Certify algebraic horizon order so collinearity on 0..check_max proves global affinity.
+            if kind == "POLY_ALGEBRA":
+                z_fibers_used: dict[int, int] = {}
+                for r_dep in live:
+                    f = reg_to_fiber.get(r_dep)
+                    if f is None or f["algebra"] not in ("CONST", "Z_AFFINE"):
+                        # Refuse modular Z_256_AFFINE / GF2_BITWISE_AFFINE wrap-around registers!
+                        return None
+                    if f["algebra"] == "Z_AFFINE":
+                        z_fibers_used[id(f)] = len(f["comp"])
+                # Cayley-Hamilton bound: homogeneous block size <= sum(dim) + 1; +2 covers affine test
+                check_max = max(2, sum(z_fibers_used.values()) + 2)
+            elif kind == "ACYCLIC_POLY":
+                reg_deg = {r: int(spec["max_deg"]) for r in range(8)}
+                for _, p_ins in b_ins[:step_pos]:
+                    p_op = p_ins[0]
+                    if p_op == "MOVI":
+                        reg_deg[p_ins[1]] = 0
+                    elif p_op in ("MOV", "ADDI", "MULI"):
+                        reg_deg[p_ins[1]] = reg_deg[p_ins[2]]
+                    elif p_op in ("ADD", "SUB"):
+                        reg_deg[p_ins[1]] = max(reg_deg[p_ins[2]], reg_deg[p_ins[3]])
+                    elif p_op == "MUL":
+                        reg_deg[p_ins[1]] = reg_deg[p_ins[2]] + reg_deg[p_ins[3]]
+                d_deg = (
+                    reg_deg[ins_b[1]]
+                    if op in ("BLTI", "BEQI")
+                    else max(reg_deg[ins_b[1]], reg_deg[ins_b[2]])
+                )
+                if d_deg > 16:
+                    return None
+                # Fundamental Theorem of Algebra: degree <= d_deg polynomial is affine iff collinear on 0..d_deg
+                check_max = max(2, d_deg)
+            else:
+                return None
 
             def eval_diff(
                 k: int,
                 *,
+                _pc_b: int = pc_b,
                 _step_pos: int = step_pos,
                 _ins_b: tuple = ins_b,
                 _op: str = op,
-            ) -> int:
+            ) -> int | None:
                 tmp = ChronoVMv2(self.vm.prog, init_regs=eval_regs_fn(k))
                 tmp.pc = b_ins[0][0]
                 for _ in range(_step_pos):
                     tmp.step_instr()
+                if tmp.pc != _pc_b:
+                    return None
                 return int(tmp.regs[_ins_b[1]]) - (
                     int(_ins_b[2]) if _op in ("BLTI", "BEQI") else int(tmp.regs[_ins_b[2]])
                 )
 
-            d0, d1, d2 = eval_diff(0), eval_diff(1), eval_diff(2)
-            slope = d1 - d0
-            if op in ("BLT", "BLTI") and warm_taken and (d2 - d1 == slope) and slope > 0:
+            diffs: list[int] = []
+            for k_probe in range(check_max + 1):
+                dk = eval_diff(k_probe)
+                if dk is None:
+                    return None
+                diffs.append(dk)
+
+            d0 = diffs[0]
+            slope = diffs[1] - d0
+            if not all(diffs[k] == d0 + k * slope for k in range(2, check_max + 1)):
+                return None
+
+            if op in ("BLT", "BLTI") and warm_taken and slope > 0:
                 horizons.append(max(0, (-d0 + slope - 1) // slope))
-            elif op == "BEQI" and (not warm_taken) and (d2 - d1 == slope):
-                horizons.append(
-                    (-d0) // slope if (slope != 0 and (-d0) % slope == 0 and (-d0) // slope >= 0) else 10**12
-                )
+            elif op == "BEQI" and not warm_taken:
+                if d0 == 0:
+                    horizons.append(0)
+                elif slope != 0 and (-d0) % slope == 0 and (-d0) // slope >= 0:
+                    horizons.append((-d0) // slope)
+                # Else: proven globally affine and never 0 for any k >= 0; does not cap finite horizons
             else:
                 return None
         return min(horizons) if horizons else None
@@ -798,11 +879,14 @@ class ChronoRosettaV2:
                 for p, ins in sp["b_ins"]:
                     inner_pcs.add(p)
                     op = ins[0]
-                    if op in ("MOV", "ADDI", "MULI", "ROL4_PAIR"):
+                    if op in ("MOV", "ADDI", "MULI", "MAXI", "XORI", "ANDI", "MOD256", "MOD65536", "ROL4_PAIR"):
                         inner_read_regs.add(ins[2])
-                    elif op in ("ADD", "SUB", "MUL", "BLT", "BNE"):
+                    elif op in ("ADD", "SUB", "MUL", "MAX", "XOR", "FSM12"):
                         inner_read_regs.add(ins[2])
                         inner_read_regs.add(ins[3])
+                    elif op in ("BLT", "BNE"):
+                        inner_read_regs.add(ins[1])
+                        inner_read_regs.add(ins[2])
                     elif op in ("BLTI", "BEQI"):
                         inner_read_regs.add(ins[1])
         if not inner_pcs:
@@ -871,8 +955,7 @@ class ChronoRosettaV2:
                 elif kind == "POLY_ALGEBRA":
                     k_flip = self._solve_horizon(
                         lambda k, _spec=spec: self._eval_poly_algebra(_spec, self.vm.regs, k),
-                        spec["b_ins"],
-                        spec["b_brs"],
+                        spec,
                     )
                     if k_flip is not None and k_flip >= 2:
                         self.vm.regs = self._eval_poly_algebra(spec, self.vm.regs, k_flip)
@@ -900,7 +983,7 @@ class ChronoRosettaV2:
                     else:
                         def eval_ng(k: int, _ng: list[list[int]] = ng, _deg: int = deg) -> list[int]:
                             return [eval_newton_gregory(_ng[r][: _deg + 1], k) for r in range(8)]
-                        k_flip = self._solve_horizon(eval_ng, spec["b_ins"], spec["b_brs"])
+                        k_flip = self._solve_horizon(eval_ng, spec)
                         if k_flip is not None and k_flip >= 2:
                             self.vm.regs = eval_ng(k_flip)
                             self.vm.cycles += k_flip * spec["block_cycles"]

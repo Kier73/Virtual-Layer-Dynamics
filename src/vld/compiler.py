@@ -471,31 +471,35 @@ class ProofProducingEGraph:
 
                 # 6b. Zero-Float Q16.16 Ternary Multiplier Folding & ReLU Optimization (OPP_10)
                 elif op == "q16_mul_const" and len(expr.args) == 1:
-                    w = int(par.get("weight_q16", 0))
-                    if w == 65536:
-                        if self.union_with_rule(expr, expr.args[0], "q16_ternary_mul_pos"):
+                    w = par.get("weight_q16")
+                    if type(w) is int:
+                        if w == 65536 and self.union_with_rule(expr, expr.args[0], "q16_ternary_mul_pos"):
                             round_delta += 1
-                    elif w == -65536:
-                        negated = IntentExpr("q16_neg", (expr.args[0],), {})
-                        if self.union_with_rule(expr, negated, "q16_ternary_mul_neg"):
-                            round_delta += 1
-                    elif w == 0:
-                        zero_e = IntentExpr("q16_const", (), {"value_q16": 0})
-                        if self.union_with_rule(expr, zero_e, "q16_ternary_mul_zero"):
-                            round_delta += 1
+                        elif w == -65536:
+                            negated = IntentExpr("q16_neg", (expr.args[0],), {})
+                            if self.union_with_rule(expr, negated, "q16_ternary_mul_neg"):
+                                round_delta += 1
+                        elif w == 0:
+                            zero_e = IntentExpr("q16_const", (), {"value_q16": 0})
+                            if self.union_with_rule(expr, zero_e, "q16_ternary_mul_zero"):
+                                round_delta += 1
 
                 elif op == "q16_add" and len(expr.args) == 2:
                     a0, a1 = expr.args[0], expr.args[1]
-                    if a1.op == "q16_const" and int(a1.params.get("value_q16", -1)) == 0:
-                        if self.union_with_rule(expr, a0, "q16_add_zero_right"):
-                            round_delta += 1
-                    if a0.op == "q16_const" and int(a0.params.get("value_q16", -1)) == 0:
-                        if self.union_with_rule(expr, a1, "q16_add_zero_left"):
-                            round_delta += 1
-
-                elif op == "q16_relu" and len(expr.args) == 1 and expr.args[0].op == "q16_relu":
-                    if self.union_with_rule(expr, expr.args[0], "q16_relu_idempotent"):
+                    v1 = a1.params.get("value_q16") if a1.op == "q16_const" else None
+                    if type(v1) is int and v1 == 0 and self.union_with_rule(expr, a0, "q16_add_zero_right"):
                         round_delta += 1
+                    v0 = a0.params.get("value_q16") if a0.op == "q16_const" else None
+                    if type(v0) is int and v0 == 0 and self.union_with_rule(expr, a1, "q16_add_zero_left"):
+                        round_delta += 1
+
+                elif (
+                    op == "q16_relu"
+                    and len(expr.args) == 1
+                    and expr.args[0].op == "q16_relu"
+                    and self.union_with_rule(expr, expr.args[0], "q16_relu_idempotent")
+                ):
+                    round_delta += 1
 
                 # 7. Congruence propagation on single-child rewrites (non-expanding, bounded depth)
                 def _ast_size(e: IntentExpr) -> int:

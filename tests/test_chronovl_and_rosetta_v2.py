@@ -534,9 +534,134 @@ def test_proof_producing_egraph_q16_zero_mul_and_standalone_audit() -> None:
 
     # Strict zero-float guard in standalone audit: float weight_q16=0.0 MUST be rejected
     from vld.compiler import RewriteProofStep
-    from vld.independent_audit import IndependentAuditError
+    from vld.independent_audit import IndependentAuditError, ed25519_verify_standalone
+
     bad_src = IntentExpr("q16_mul_const", (x0,), {"weight_q16": 0.0})
     bad_tgt = IntentExpr("q16_const", (), {"value_q16": 0})
     bad_step = RewriteProofStep(0, "q16_ternary_mul_zero", bad_src.to_dict(), bad_tgt.to_dict())
     with pytest.raises(IndependentAuditError):
         verify_rewrite_proof_chain_standalone(bad_src.to_dict(), bad_tgt.to_dict(), [bad_step.to_dict()])
+
+    # ProofProducingEGraph itself MUST NOT coerce float/bool weight_q16 or value_q16 via int()
+    for bad_e in (
+        IntentExpr("q16_mul_const", (x0,), {"weight_q16": 0.5}),
+        IntentExpr("q16_mul_const", (x0,), {"weight_q16": 0.0}),
+        IntentExpr("q16_mul_const", (x0,), {"weight_q16": False}),
+        IntentExpr("q16_add", (x0, IntentExpr("q16_const", (), {"value_q16": 0.5})), {}),
+        IntentExpr("q16_add", (x0, IntentExpr("q16_const", (), {"value_q16": False})), {}),
+    ):
+        eg_bad = ProofProducingEGraph()
+        eg_bad.add_expr(bad_e)
+        assert eg_bad.saturate(max_rounds=4) == 0
+        assert eg_bad.equivalent_expressions(bad_e) == (bad_e,)
+
+    # Adversarial non-str / non-bytes inputs to ed25519_verify_standalone MUST return False fail-closed
+    class _FakeLen:
+        def __len__(self) -> int:
+            return 64
+
+        def __add__(self, _other: object) -> str:
+            return "0" * 192
+
+    for bad_args in (
+        (None, b"msg", "0" * 128),
+        (123, b"msg", "0" * 128),
+        (b"0" * 64, b"msg", b"0" * 128),
+        ("0" * 64, "str-msg", "0" * 128),
+        ("0" * 64, memoryview(b"msg"), "0" * 128),
+        (_FakeLen(), b"msg", "0" * 128),
+    ):
+        assert ed25519_verify_standalone(*bad_args) is False  # type: ignore[arg-type]
+
+
+def test_chrono_rosetta_v2_adversarial_horizon_dirty_ram_and_rg_coupling() -> None:
+    # 1. Dirty out-of-alphabet STORE at target_end (= end_a - 1) MUST fail closed (no KeyError),
+    #    and a subsequent repairing STORE MUST still refresh the dirty chunk cleanly!
+    prog_ram_dirty = [
+        ("MOVI", 0, 0),
+        ("MOVI", 1, 40),
+        ("MOVI", 2, 0),
+        ("LOAD", 3, 0),
+        ("FSM12", 2, 2, 3),
+        ("ADDI", 0, 0, 1),
+        ("BLT", 0, 1, 3),
+        ("BEQI", 4, 2, 19),
+        ("BEQI", 4, 1, 14),
+        ("MOVI", 4, 1),
+        ("MOVI", 6, 39),
+        ("MOVI", 7, 999),
+        ("STORE", 6, 7),
+        ("JMP", 0),
+        ("MOVI", 4, 2),
+        ("MOVI", 6, 39),
+        ("MOVI", 7, 5),
+        ("STORE", 6, 7),
+        ("JMP", 0),
+        ("HALT",),
+    ]
+    ram_init = [i % 16 for i in range(64)]
+    bf_d = ChronoVMv2(prog_ram_dirty, ram_init=list(ram_init)).run_brute_force()
+    acc_d = ChronoRosettaV2(ChronoVMv2(prog_ram_dirty, ram_init=list(ram_init))).run_accelerated()
+    assert acc_d["regs"] == bf_d["regs"] and acc_d["total_cycles"] == bf_d["cycles"]
+
+    # 2. Cubic ACYCLIC_POLY d(k) = k(k-1)(k-2) + k - 10 (collinear on k=0,1,2) MUST NOT warp past exit
+    prog_cubic = [
+        ("ADDI", 1, 0, -1),
+        ("ADDI", 2, 0, -2),
+        ("MUL", 3, 0, 1),
+        ("MUL", 3, 3, 2),
+        ("ADD", 3, 3, 0),
+        ("ADDI", 0, 0, 1),
+        ("BLT", 3, 4, 0),
+        ("HALT",),
+    ]
+    init_cubic = [-6, 0, 0, 0, 10, 0, 0, 0]
+    bf_c = ChronoVMv2(prog_cubic, init_regs=list(init_cubic)).run_brute_force()
+    acc_c = ChronoRosettaV2(ChronoVMv2(prog_cubic, init_regs=list(init_cubic))).run_accelerated()
+    assert acc_c["regs"] == bf_c["regs"] and acc_c["total_cycles"] == bf_c["cycles"]
+
+    # 3. Z_256_AFFINE wrap-around side exit (BEQI r0, 5 after 255->0 wrap) MUST NOT be skipped
+    prog_wrap = [
+        ("ADDI", 0, 0, 1),
+        ("MOD256", 0, 0),
+        ("ADDI", 1, 1, 1),
+        ("BEQI", 0, 5, 5),
+        ("BLTI", 1, 100, 0),
+        ("HALT",),
+    ]
+    init_wrap = [244, 0, 0, 0, 0, 0, 0, 0]
+    bf_w = ChronoVMv2(prog_wrap, init_regs=list(init_wrap)).run_brute_force()
+    acc_w = ChronoRosettaV2(ChronoVMv2(prog_wrap, init_regs=list(init_wrap))).run_accelerated()
+    assert acc_w["regs"] == bf_w["regs"] and acc_w["total_cycles"] == bf_w["cycles"]
+
+    # 4. Multi-branch POLY_ALGEBRA with clean Z_AFFINE side-exit BEQI + back-edge BLTI warps cleanly!
+    prog_multi_br = [
+        ("ADDI", 0, 0, 1),
+        ("ADDI", 1, 1, 2),
+        ("BEQI", 0, 42, 4),
+        ("BLTI", 0, 100, 0),
+        ("HALT",),
+    ]
+    bf_m = ChronoVMv2(prog_multi_br).run_brute_force()
+    acc_m = ChronoRosettaV2(ChronoVMv2(prog_multi_br)).run_accelerated()
+    assert acc_m["regs"] == bf_m["regs"] and acc_m["total_cycles"] == bf_m["cycles"]
+    assert acc_m["cycles_warped"] > 0
+
+    # 5. _outer_body_is_clean_rg MUST reject outer ROL4_PAIR r4 read as ins[1] of inner BLT(4, 2, 1)
+    prog_rol_inner = [
+        ("MOVI", 2, 200),
+        ("ADDI", 2, 2, -1),
+        ("ADDI", 5, 5, 1),
+        ("BLT", 4, 2, 1),
+        ("ROL4_PAIR", 4, 4),
+        ("ADDI", 0, 0, 1),
+        ("BLT", 0, 1, 0),
+        ("HALT",),
+    ]
+    init_ri = [0, 30, 0, 0, 0x11, 0, 0, 0]
+    vm_ri = ChronoVMv2(prog_rol_inner, init_regs=list(init_ri))
+    ros_ri = ChronoRosettaV2(vm_ri)
+    acc_ri = ros_ri.run_accelerated()
+    bf_ri = ChronoVMv2(prog_rol_inner, init_regs=list(init_ri)).run_brute_force()
+    assert acc_ri["regs"] == bf_ri["regs"] and acc_ri["total_cycles"] == bf_ri["cycles"]
+    assert ros_ri._outer_body_is_clean_rg(0, 6) is False

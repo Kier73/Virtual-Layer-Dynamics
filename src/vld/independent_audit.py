@@ -102,6 +102,12 @@ def _ed_decode_strict(raw: bytes) -> tuple[int, int, int, int]:
 
 def ed25519_verify_standalone(public_key_hex: str, message: bytes, signature_hex: str) -> bool:
     """Zero-import RFC 8032 §5.1.7 cofactored Ed25519 public-key signature verifier."""
+    if (
+        not isinstance(public_key_hex, str)
+        or not isinstance(signature_hex, str)
+        or not isinstance(message, (bytes, bytearray))
+    ):
+        return False
     try:
         if len(public_key_hex) != 64 or len(signature_hex) != 128:
             return False
@@ -115,7 +121,7 @@ def ed25519_verify_standalone(public_key_hex: str, message: bytes, signature_hex
             return False
         a_pt = _ed_decode_strict(pub_b)
         r_pt = _ed_decode_strict(r_enc)
-        k = int.from_bytes(hashlib.sha512(r_enc + pub_b + message).digest(), "little") % _ED_L
+        k = int.from_bytes(hashlib.sha512(r_enc + pub_b + bytes(message)).digest(), "little") % _ED_L
         lhs = _ed_mul(8 * s_int, _ED_BASE)
         rhs = _ed_add(_ed_mul(8, r_pt), _ed_mul(8 * k, a_pt))
         return ((lhs[0] * rhs[2] - rhs[0] * lhs[2]) % _ED_P == 0) and (
