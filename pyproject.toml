@@ -47,6 +47,7 @@ dev = [
 ]
 numerics = [
   "numpy>=1.26",
+  "sympy>=1.12",
 ]
 crypto = [
   "cryptography>=43.0,<47.0",
