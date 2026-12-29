@@ -1,0 +1,146 @@
+{
+  "compatibility": {
+    "envelope_schema": "vl.capability-envelope.v1",
+    "platforms": [
+      "windows",
+      "linux",
+      "macos"
+    ],
+    "python": ">=3.11"
+  },
+  "dependencies": [],
+  "executable_artifacts": [
+    {
+      "entrypoint": "vld.egraph_optimizer:capability_optimize_circuit",
+      "id": "vld-egraph-silicon-optimizer",
+      "kind": "python_callable",
+      "path": "src/vld/egraph_optimizer.py",
+      "pythonpath": [
+        "src"
+      ],
+      "sha256": "4bd82aa7775932a7d775e69d97e0db4f7d4346bf996c59674e3f4f32a4e84a14",
+      "size_bytes": 62395
+    },
+    {
+      "entrypoint": "vld.independent_audit:verify_circuit_optimization_certificate_standalone",
+      "id": "vld-standalone-proof-verifier",
+      "kind": "python_callable",
+      "path": "src/vld/independent_audit.py",
+      "pythonpath": [
+        "src"
+      ],
+      "sha256": "d9d8c91724d8aaf5e61afeb86510008f87f57da2261a2c544eb2af67d91d9d4c",
+      "size_bytes": 81142
+    }
+  ],
+  "identity": "vld.egraph-silicon-optimizer",
+  "input_contract": {
+    "additional_properties": false,
+    "properties": {
+      "circuit": {
+        "required": [
+          "circuit_id",
+          "inputs",
+          "outputs"
+        ],
+        "type": "object"
+      },
+      "max_factor_passes": {
+        "minimum": 1,
+        "type": "integer"
+      },
+      "max_saturation_rounds": {
+        "minimum": 1,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "circuit"
+    ],
+    "type": "object"
+  },
+  "intention": {
+    "description": "Optimize multi-output Boolean, ANF, and zero-float Q16.16 piecewise-affine circuits via ProofProducingEGraph equality saturation and emit independently verifiable rewrite proof certificates.",
+    "domain": "formal-circuit-optimization",
+    "operations": [
+      "egraph_boolean_anf_optimize",
+      "egraph_q16_optimize",
+      "emit_verified_rewrite_proof"
+    ],
+    "tags": [
+      "egraph",
+      "boolean",
+      "anf",
+      "q16",
+      "proof-carrying",
+      "silicon"
+    ]
+  },
+  "invariants": [
+    {
+      "field": "audit_status",
+      "id": "standalone_proof_verified",
+      "op": "eq",
+      "value": "VERIFIED"
+    },
+    {
+      "field": "certificate_digest",
+      "id": "certificate_digest_sha256",
+      "op": "sha256_hex"
+    },
+    {
+      "field": "post_dag_gates",
+      "id": "non_increasing_dag_gates",
+      "op": "field_le_field",
+      "other_field": "pre_dag_gates"
+    }
+  ],
+  "output_contract": {
+    "required": [
+      "circuit_id",
+      "audit_status",
+      "certificate_digest",
+      "pre_dag_gates",
+      "post_dag_gates",
+      "pre_tree_gates",
+      "post_tree_gates",
+      "cse_shared_gate_nodes",
+      "total_proof_steps",
+      "certificate"
+    ],
+    "type": "object"
+  },
+  "provenance": {
+    "digest_algorithm": "sha256",
+    "envelope_sha256": "52da925a2d18d72246a63a0c38adebc5037fb6e44225c9db483bdb37f7ef7a3e",
+    "producer": "vld.egraph_optimizer",
+    "source_repository": "Virtual-Layer-Dynamics-main",
+    "source_revision": "002848c1f900759920233669ac8408e0997276f9"
+  },
+  "resource_requirements": {
+    "deterministic": true,
+    "max_memory_bytes": 67108864,
+    "max_wall_seconds": 30,
+    "network_policy": "none",
+    "requires_gpu": false
+  },
+  "schema": "vl.capability-envelope.v1",
+  "source_repository": "Virtual-Layer-Dynamics-main",
+  "source_revision": "002848c1f900759920233669ac8408e0997276f9",
+  "verification_evidence": {
+    "benchmark_circuit_id": "hidden_mode_protocol_mealy",
+    "cse_shared_gate_nodes": 15,
+    "evidence_sha256": "f1edc4b01bd24b1c7ce45162470035ce0bd539a715eba8bc1b1b98946688d165",
+    "failed_count": 0,
+    "passed": true,
+    "post_dag_gates": 103,
+    "post_tree_gates": 170,
+    "pre_dag_gates": 127,
+    "pre_tree_gates": 646,
+    "standalone_audit_status": "VERIFIED",
+    "status": "verified",
+    "total_proof_steps": 3798,
+    "zero_float_ast_verified": true
+  },
+  "version": "1.0.0"
+}
