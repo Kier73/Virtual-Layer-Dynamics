@@ -177,7 +177,40 @@ def _validate_canonical_value(val: Any) -> Any:
     raise IndependentAuditError(f"Unsupported canonical type {type(val).__name__}.")
 
 
+def _is_fast_plain_json_tree(value: Any) -> bool:
+    """Return True iff `value` uses only plain dict(str->...)/list/str/int/bool/None (no floats/subclasses)."""
+    stack = [value]
+    while stack:
+        cur = stack.pop()
+        t = type(cur)
+        if t is str or t is int or t is bool or cur is None:
+            continue
+        if t is list:
+            stack.extend(cur)
+            continue
+        if t is dict:
+            for k, v in cur.items():
+                if type(k) is not str:
+                    return False
+                stack.append(v)
+            continue
+        return False
+    return True
+
+
 def independent_canonical_bytes(value: Any) -> bytes:
+    if _is_fast_plain_json_tree(value):
+        try:
+            text = json.dumps(
+                value,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            )
+            return text.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise IndependentAuditError(f"Invalid UTF-8 surrogate in canonical value: {exc}") from exc
     clean = _validate_canonical_value(value)
     text = json.dumps(
         clean,
@@ -668,8 +701,190 @@ def _affine_monoid_power_mod(a: int, b: int, n: int, m: int) -> tuple[int, int]:
     return res_a, res_b
 
 
+_I32_MIN = -(1 << 31)
+_I32_MAX = (1 << 31) - 1
+_GATE_OPS = frozenset(
+    {
+        "b_not",
+        "b_and",
+        "b_or",
+        "b_xor",
+        "b_mux",
+        "q16_neg",
+        "q16_add",
+        "q16_mul_const",
+        "q16_relu",
+        "q16_step",
+        "affine_mod",
+        "affine_chain",
+        "iterate_affine",
+        "closed_orbit_jump",
+    }
+)
+
+
+def _i32_clamp_standalone(x: int) -> int:
+    if x > _I32_MAX:
+        return _I32_MAX
+    if x < _I32_MIN:
+        return _I32_MIN
+    return x
+
+
+def _q16_mul_tie_even_standalone(a: int, b: int) -> int:
+    prod = a * b
+    neg = prod < 0
+    ap = -prod if neg else prod
+    q = ap >> 16
+    rem = ap & 0xFFFF
+    if rem > 0x8000 or (rem == 0x8000 and (q & 1) == 1):
+        q += 1
+    return _i32_clamp_standalone(-q if neg else q)
+
+
+def _strict_struct_eq(a: Any, b: Any) -> bool:
+    """Exact type-strict structural equality over already-validated JSON trees (fast zero-alloc path)."""
+    if a is b:
+        return True
+    ta = type(a)
+    if ta is not type(b):
+        return False
+    if ta is str or ta is int or ta is bool or a is None:
+        return a == b
+    if ta is dict:
+        if len(a) != len(b):
+            return False
+        for k, va in a.items():
+            if k not in b or not _strict_struct_eq(va, b[k]):
+                return False
+        return True
+    if ta is list or ta is tuple:
+        n = len(a)
+        if n != len(b):
+            return False
+        for i in range(n):
+            if not _strict_struct_eq(a[i], b[i]):
+                return False
+        return True
+    if ta is float:
+        return (a == b) and (math.copysign(1.0, a) == math.copysign(1.0, b) or (a == 0.0 and b == 0.0))
+    return a == b
+
+
+def _expr_eq(a: Any, b: Any) -> bool:
+    if type(a) is dict and type(b) is dict:
+        return _strict_struct_eq(a, b)
+    return isinstance(a, Mapping) and isinstance(b, Mapping) and (
+        independent_canonical_bytes(a) == independent_canonical_bytes(b)
+    )
+
+
+def _is_bconst(e: Any, expected: int) -> bool:
+    if not isinstance(e, Mapping) or str(e.get("op", "")) != "b_const":
+        return False
+    if list(e.get("args", ())):
+        return False
+    val = dict(e.get("params", {})).get("value")
+    return type(val) is int and val == expected
+
+
+def _get_bconst(e: Any) -> int | None:
+    if not isinstance(e, Mapping) or str(e.get("op", "")) != "b_const" or list(e.get("args", ())):
+        return None
+    val = dict(e.get("params", {})).get("value")
+    if type(val) is int and val in (0, 1):
+        return val
+    return None
+
+
+def _get_q16const(e: Any) -> int | None:
+    if not isinstance(e, Mapping) or str(e.get("op", "")) != "q16_const" or list(e.get("args", ())):
+        return None
+    val = dict(e.get("params", {})).get("value_q16")
+    if type(val) is int and _I32_MIN <= val <= _I32_MAX:
+        return val
+    return None
+
+
+def _is_bnot_of(e: Any, inner: Any) -> bool:
+    if not isinstance(e, Mapping) or str(e.get("op", "")) != "b_not":
+        return False
+    args = list(e.get("args", ()))
+    return len(args) == 1 and _expr_eq(args[0], inner)
+
+
+def _match_distributive_factor(
+    left: Mapping[str, Any],
+    right: Mapping[str, Any],
+    *,
+    outer_op: str,
+    inner_op: str,
+) -> bool:
+    if str(left.get("op", "")) != outer_op or str(right.get("op", "")) != inner_op:
+        return False
+    largs = list(left.get("args", ()))
+    rargs = list(right.get("args", ()))
+    if len(largs) != 2 or len(rargs) != 2:
+        return False
+    if not (isinstance(largs[0], Mapping) and isinstance(largs[1], Mapping)):
+        return False
+    if str(largs[0].get("op", "")) != inner_op or str(largs[1].get("op", "")) != inner_op:
+        return False
+    p = list(largs[0].get("args", ()))
+    q = list(largs[1].get("args", ()))
+    if len(p) != 2 or len(q) != 2:
+        return False
+    # Check both right = inner(common, outer(r1, r2)) and inner(outer(r1, r2), common)
+    for r_common, r_outer in ((rargs[0], rargs[1]), (rargs[1], rargs[0])):
+        if not isinstance(r_outer, Mapping) or str(r_outer.get("op", "")) != outer_op:
+            continue
+        ro_args = list(r_outer.get("args", ()))
+        if len(ro_args) != 2:
+            continue
+        for i in (0, 1):
+            for j in (0, 1):
+                if _expr_eq(p[i], q[j]) and _expr_eq(p[i], r_common):
+                    rem1, rem2 = p[1 - i], q[1 - j]
+                    if (_expr_eq(ro_args[0], rem1) and _expr_eq(ro_args[1], rem2)) or (
+                        _expr_eq(ro_args[0], rem2) and _expr_eq(ro_args[1], rem1)
+                    ):
+                        return True
+    return False
+
+
+def _is_xor_branch_pair(pair: Sequence[Any], u: Any, neg_v: Any) -> bool:
+    return (_expr_eq(pair[0], u) and _is_bnot_of(pair[1], neg_v)) or (
+        _expr_eq(pair[1], u) and _is_bnot_of(pair[0], neg_v)
+    )
+
+
+def _is_xnor_pos_pair(pair: Sequence[Any], x: Any, y: Any) -> bool:
+    return (_expr_eq(pair[0], x) and _expr_eq(pair[1], y)) or (_expr_eq(pair[1], x) and _expr_eq(pair[0], y))
+
+
+def _is_xnor_neg_pair(pair: Sequence[Any], x: Any, y: Any) -> bool:
+    return (_is_bnot_of(pair[0], x) and _is_bnot_of(pair[1], y)) or (
+        _is_bnot_of(pair[1], x) and _is_bnot_of(pair[0], y)
+    )
+
+
 def _check_atomic_rewrite_rule(rule_id: str, lhs: Mapping[str, Any], rhs: Mapping[str, Any]) -> bool:
     """Check one bidirectional algebraic/structural rewrite rule without trusting optimizer state."""
+    # Congruence is symmetric — check directly once without redundant reverse traversal.
+    if rule_id.startswith("congruence:"):
+        lop = str(lhs.get("op", ""))
+        rop = str(rhs.get("op", ""))
+        if lop == rop and _expr_eq(dict(lhs.get("params", {})), dict(rhs.get("params", {}))):
+            largs = list(lhs.get("args", ()))
+            rargs = list(rhs.get("args", ()))
+            if len(largs) == len(rargs) and len(largs) >= 1:
+                diffs = [i for i in range(len(largs)) if not _expr_eq(largs[i], rargs[i])]
+                if len(diffs) == 1:
+                    sub_rule = rule_id.split(":", 1)[1]
+                    d_idx = diffs[0]
+                    return _check_atomic_rewrite_rule(sub_rule, largs[d_idx], rargs[d_idx])
+        return False
+
     for left, right in ((lhs, rhs), (rhs, lhs)):
         lop = str(left.get("op", ""))
         rop = str(right.get("op", ""))
@@ -852,18 +1067,346 @@ def _check_atomic_rewrite_rule(rule_id: str, lhs: Mapping[str, Any], rhs: Mappin
             ):
                 return True
 
-        elif rule_id.startswith("congruence:") and lop == rop and independent_canonical_bytes(lpar) == independent_canonical_bytes(rpar):
-            sub_rule = rule_id.split(":", 1)[1]
-            if len(largs) == len(rargs) and len(largs) >= 1:
-                diffs = [
-                    i
-                    for i in range(len(largs))
-                    if independent_canonical_bytes(largs[i]) != independent_canonical_bytes(rargs[i])
-                ]
-                if len(diffs) == 1:
-                    d_idx = diffs[0]
-                    if _check_atomic_rewrite_rule(sub_rule, largs[d_idx], rargs[d_idx]):
+        # --- Extended Q16.16 Piecewise-Affine Rules (100% universal over int32) ---
+        elif rule_id == "q16_const_fold_add" and lop == "q16_add" and len(largs) == 2:
+            c0 = _get_q16const(largs[0])
+            c1 = _get_q16const(largs[1])
+            rc = _get_q16const(right)
+            if c0 is not None and c1 is not None and rc is not None and rc == _i32_clamp_standalone(c0 + c1):
+                return True
+
+        elif rule_id == "q16_const_fold_mul" and lop == "q16_mul_const" and len(largs) == 1:
+            w_raw = lpar.get("weight_q16")
+            c0 = _get_q16const(largs[0])
+            rc = _get_q16const(right)
+            if (
+                type(w_raw) is int
+                and _I32_MIN <= w_raw <= _I32_MAX
+                and c0 is not None
+                and rc is not None
+                and rc == _q16_mul_tie_even_standalone(w_raw, c0)
+            ):
+                return True
+
+        elif rule_id == "q16_const_fold_neg" and lop == "q16_neg" and len(largs) == 1:
+            c0 = _get_q16const(largs[0])
+            rc = _get_q16const(right)
+            if c0 is not None and rc is not None and rc == _i32_clamp_standalone(-c0):
+                return True
+
+        elif rule_id == "q16_const_fold_relu" and lop == "q16_relu" and len(largs) == 1:
+            c0 = _get_q16const(largs[0])
+            rc = _get_q16const(right)
+            if c0 is not None and rc is not None and rc == max(0, c0):
+                return True
+
+        elif rule_id == "q16_neg_relu_zero" and lop == "q16_relu" and len(largs) == 1:
+            inner = largs[0]
+            rc = _get_q16const(right)
+            if (
+                rc == 0
+                and isinstance(inner, Mapping)
+                and str(inner.get("op", "")) == "q16_neg"
+                and len(list(inner.get("args", ()))) == 1
+                and isinstance(inner["args"][0], Mapping)
+                and str(inner["args"][0].get("op", "")) == "q16_relu"
+            ):
+                return True
+
+        elif rule_id == "q16_relu_sum_relu" and lop == "q16_relu" and len(largs) == 1:
+            inner = largs[0]
+            if (
+                isinstance(inner, Mapping)
+                and str(inner.get("op", "")) == "q16_add"
+                and len(list(inner.get("args", ()))) == 2
+                and all(isinstance(ch, Mapping) and str(ch.get("op", "")) == "q16_relu" for ch in inner["args"])
+                and _expr_eq(inner, right)
+            ):
+                return True
+
+        elif rule_id == "q16_double_neg_relu" and lop == "q16_neg" and len(largs) == 1:
+            inner = largs[0]
+            if (
+                isinstance(inner, Mapping)
+                and str(inner.get("op", "")) == "q16_neg"
+                and len(list(inner.get("args", ()))) == 1
+                and isinstance(inner["args"][0], Mapping)
+                and str(inner["args"][0].get("op", "")) == "q16_relu"
+                and _expr_eq(inner["args"][0], right)
+            ):
+                return True
+
+        elif rule_id == "q16_add_commute" and lop == "q16_add" and rop == "q16_add":
+            if len(largs) == 2 and len(rargs) == 2 and _expr_eq(largs[0], rargs[1]) and _expr_eq(largs[1], rargs[0]):
+                return True
+
+        # --- Boolean / ANF Algebraic & Circuit Simplification Rules ---
+        elif rule_id == "bool_const_fold_not" and lop == "b_not" and len(largs) == 1:
+            cv = _get_bconst(largs[0])
+            rv = _get_bconst(right)
+            if cv is not None and rv is not None and rv == (1 - cv):
+                return True
+
+        elif rule_id == "bool_const_fold_and" and lop == "b_and" and len(largs) == 2:
+            if (_is_bconst(largs[0], 0) or _is_bconst(largs[1], 0)) and _is_bconst(right, 0):
+                return True
+            if _is_bconst(largs[0], 1) and _expr_eq(largs[1], right):
+                return True
+            if _is_bconst(largs[1], 1) and _expr_eq(largs[0], right):
+                return True
+
+        elif rule_id == "bool_const_fold_or" and lop == "b_or" and len(largs) == 2:
+            if (_is_bconst(largs[0], 1) or _is_bconst(largs[1], 1)) and _is_bconst(right, 1):
+                return True
+            if _is_bconst(largs[0], 0) and _expr_eq(largs[1], right):
+                return True
+            if _is_bconst(largs[1], 0) and _expr_eq(largs[0], right):
+                return True
+
+        elif rule_id == "bool_const_fold_xor" and lop == "b_xor" and len(largs) == 2:
+            if _is_bconst(largs[0], 0) and _expr_eq(largs[1], right):
+                return True
+            if _is_bconst(largs[1], 0) and _expr_eq(largs[0], right):
+                return True
+            if _is_bconst(largs[0], 1) and _is_bconst(largs[1], 1) and _is_bconst(right, 0):
+                return True
+
+        elif rule_id == "bool_xor_one_to_not" and lop == "b_xor" and len(largs) == 2:
+            if _is_bconst(largs[0], 1) and _is_bnot_of(right, largs[1]):
+                return True
+            if _is_bconst(largs[1], 1) and _is_bnot_of(right, largs[0]):
+                return True
+
+        elif rule_id == "bool_double_not" and lop == "b_not" and len(largs) == 1:
+            if _is_bnot_of(largs[0], right):
+                return True
+
+        elif (
+            (rule_id == "bool_and_idemp" and lop == "b_and")
+            or (rule_id == "bool_or_idemp" and lop == "b_or")
+        ) and len(largs) == 2:
+            if _expr_eq(largs[0], largs[1]) and _expr_eq(largs[0], right):
+                return True
+
+        elif rule_id == "bool_xor_cancel" and lop == "b_xor" and len(largs) == 2:
+            if _expr_eq(largs[0], largs[1]) and _is_bconst(right, 0):
+                return True
+
+        elif rule_id == "bool_and_complement" and lop == "b_and" and len(largs) == 2:
+            if (_is_bnot_of(largs[0], largs[1]) or _is_bnot_of(largs[1], largs[0])) and _is_bconst(right, 0):
+                return True
+
+        elif (
+            (rule_id == "bool_or_complement" and lop == "b_or")
+            or (rule_id == "bool_xor_complement" and lop == "b_xor")
+        ) and len(largs) == 2:
+            if (_is_bnot_of(largs[0], largs[1]) or _is_bnot_of(largs[1], largs[0])) and _is_bconst(right, 1):
+                return True
+
+        elif rule_id == "bool_or_absorb" and lop == "b_or" and len(largs) == 2:
+            for x, other in ((largs[0], largs[1]), (largs[1], largs[0])):
+                if (
+                    isinstance(other, Mapping)
+                    and str(other.get("op", "")) == "b_and"
+                    and len(list(other.get("args", ()))) == 2
+                    and (_expr_eq(other["args"][0], x) or _expr_eq(other["args"][1], x))
+                    and _expr_eq(x, right)
+                ):
+                    return True
+
+        elif rule_id == "bool_and_absorb" and lop == "b_and" and len(largs) == 2:
+            for x, other in ((largs[0], largs[1]), (largs[1], largs[0])):
+                if (
+                    isinstance(other, Mapping)
+                    and str(other.get("op", "")) == "b_or"
+                    and len(list(other.get("args", ()))) == 2
+                    and (_expr_eq(other["args"][0], x) or _expr_eq(other["args"][1], x))
+                    and _expr_eq(x, right)
+                ):
+                    return True
+
+        elif rule_id == "bool_or_complement_absorb" and lop == "b_or" and rop == "b_or" and len(largs) == 2 and len(rargs) == 2:
+            for x, other in ((largs[0], largs[1]), (largs[1], largs[0])):
+                if isinstance(other, Mapping) and str(other.get("op", "")) == "b_and" and len(list(other.get("args", ()))) == 2:
+                    oa, ob = other["args"][0], other["args"][1]
+                    for neg_part, rem in ((oa, ob), (ob, oa)):
+                        if (_is_bnot_of(neg_part, x) or _is_bnot_of(x, neg_part)) and (
+                            (_expr_eq(rargs[0], x) and _expr_eq(rargs[1], rem))
+                            or (_expr_eq(rargs[1], x) and _expr_eq(rargs[0], rem))
+                        ):
+                            return True
+
+        elif rule_id == "bool_and_complement_absorb" and lop == "b_and" and rop == "b_and" and len(largs) == 2 and len(rargs) == 2:
+            for x, other in ((largs[0], largs[1]), (largs[1], largs[0])):
+                if isinstance(other, Mapping) and str(other.get("op", "")) == "b_or" and len(list(other.get("args", ()))) == 2:
+                    oa, ob = other["args"][0], other["args"][1]
+                    for neg_part, rem in ((oa, ob), (ob, oa)):
+                        if (_is_bnot_of(neg_part, x) or _is_bnot_of(x, neg_part)) and (
+                            (_expr_eq(rargs[0], x) and _expr_eq(rargs[1], rem))
+                            or (_expr_eq(rargs[1], x) and _expr_eq(rargs[0], rem))
+                        ):
+                            return True
+
+        elif rule_id == "bool_factor_and_over_or":
+            if _match_distributive_factor(left, right, outer_op="b_or", inner_op="b_and"):
+                return True
+
+        elif rule_id == "bool_factor_and_over_xor":
+            if _match_distributive_factor(left, right, outer_op="b_xor", inner_op="b_and"):
+                return True
+
+        elif rule_id == "bool_factor_or_over_and":
+            if _match_distributive_factor(left, right, outer_op="b_and", inner_op="b_or"):
+                return True
+
+        elif rule_id == "bool_commute" and lop == rop and lop in ("b_and", "b_or", "b_xor"):
+            if len(largs) == 2 and len(rargs) == 2 and _expr_eq(largs[0], rargs[1]) and _expr_eq(largs[1], rargs[0]):
+                return True
+
+        elif rule_id == "bool_assoc" and lop == rop and lop in ("b_and", "b_or", "b_xor"):
+            if (
+                len(largs) == 2
+                and len(rargs) == 2
+                and isinstance(largs[0], Mapping)
+                and str(largs[0].get("op", "")) == lop
+                and len(list(largs[0].get("args", ()))) == 2
+                and isinstance(rargs[1], Mapping)
+                and str(rargs[1].get("op", "")) == lop
+                and len(list(rargs[1].get("args", ()))) == 2
+                and _expr_eq(largs[0]["args"][0], rargs[0])
+                and _expr_eq(largs[0]["args"][1], rargs[1]["args"][0])
+                and _expr_eq(largs[1], rargs[1]["args"][1])
+            ):
+                return True
+
+        elif rule_id == "bool_xor_cancel_assoc" and lop == "b_xor" and len(largs) == 2:
+            for single, pair in ((largs[0], largs[1]), (largs[1], largs[0])):
+                if isinstance(pair, Mapping) and str(pair.get("op", "")) == "b_xor" and len(list(pair.get("args", ()))) == 2:
+                    if _expr_eq(pair["args"][0], single) and _expr_eq(pair["args"][1], right):
                         return True
+                    if _expr_eq(pair["args"][1], single) and _expr_eq(pair["args"][0], right):
+                        return True
+
+        elif rule_id == "bool_and_idemp_assoc" and lop == "b_and" and len(largs) == 2:
+            for single, pair in ((largs[0], largs[1]), (largs[1], largs[0])):
+                if (
+                    isinstance(pair, Mapping)
+                    and str(pair.get("op", "")) == "b_and"
+                    and len(list(pair.get("args", ()))) == 2
+                    and (_expr_eq(pair["args"][0], single) or _expr_eq(pair["args"][1], single))
+                    and _expr_eq(pair, right)
+                ):
+                    return True
+
+        elif rule_id == "bool_or_idemp_assoc" and lop == "b_or" and len(largs) == 2:
+            for single, pair in ((largs[0], largs[1]), (largs[1], largs[0])):
+                if (
+                    isinstance(pair, Mapping)
+                    and str(pair.get("op", "")) == "b_or"
+                    and len(list(pair.get("args", ()))) == 2
+                    and (_expr_eq(pair["args"][0], single) or _expr_eq(pair["args"][1], single))
+                    and _expr_eq(pair, right)
+                ):
+                    return True
+
+        elif rule_id == "bool_mux_const_sel" and lop == "b_mux" and len(largs) == 3:
+            if _is_bconst(largs[0], 1) and _expr_eq(largs[1], right):
+                return True
+            if _is_bconst(largs[0], 0) and _expr_eq(largs[2], right):
+                return True
+
+        elif rule_id == "bool_mux_same_branch" and lop == "b_mux" and len(largs) == 3:
+            if _expr_eq(largs[1], largs[2]) and _expr_eq(largs[1], right):
+                return True
+
+        elif rule_id == "bool_mux_to_gate" and lop == "b_mux" and len(largs) == 3:
+            sel, hi, lo = largs[0], largs[1], largs[2]
+            if _is_bconst(hi, 1) and _is_bconst(lo, 0) and _expr_eq(sel, right):
+                return True
+            if _is_bconst(hi, 0) and _is_bconst(lo, 1) and _is_bnot_of(right, sel):
+                return True
+            if (
+                _is_bconst(hi, 1)
+                and rop == "b_or"
+                and len(rargs) == 2
+                and (
+                    (_expr_eq(rargs[0], sel) and _expr_eq(rargs[1], lo))
+                    or (_expr_eq(rargs[1], sel) and _expr_eq(rargs[0], lo))
+                )
+            ):
+                return True
+            if (
+                _is_bconst(lo, 0)
+                and rop == "b_and"
+                and len(rargs) == 2
+                and (
+                    (_expr_eq(rargs[0], sel) and _expr_eq(rargs[1], hi))
+                    or (_expr_eq(rargs[1], sel) and _expr_eq(rargs[0], hi))
+                )
+            ):
+                return True
+            if (
+                _is_bconst(hi, 0)
+                and rop == "b_and"
+                and len(rargs) == 2
+                and (
+                    (_is_bnot_of(rargs[0], sel) and _expr_eq(rargs[1], lo))
+                    or (_is_bnot_of(rargs[1], sel) and _expr_eq(rargs[0], lo))
+                )
+            ):
+                return True
+            if (
+                _is_bconst(lo, 1)
+                and rop == "b_or"
+                and len(rargs) == 2
+                and (
+                    (_is_bnot_of(rargs[0], sel) and _expr_eq(rargs[1], hi))
+                    or (_is_bnot_of(rargs[1], sel) and _expr_eq(rargs[0], hi))
+                )
+            ):
+                return True
+
+        elif rule_id == "bool_demorgan_not_or" and lop == "b_not" and rop == "b_and" and len(largs) == 1 and len(rargs) == 2:
+            inner = largs[0]
+            if isinstance(inner, Mapping) and str(inner.get("op", "")) == "b_or" and len(list(inner.get("args", ()))) == 2:
+                a, b = inner["args"][0], inner["args"][1]
+                if (_is_bnot_of(rargs[0], a) and _is_bnot_of(rargs[1], b)) or (
+                    _is_bnot_of(rargs[0], b) and _is_bnot_of(rargs[1], a)
+                ):
+                    return True
+
+        elif rule_id == "bool_demorgan_not_and" and lop == "b_not" and rop == "b_or" and len(largs) == 1 and len(rargs) == 2:
+            inner = largs[0]
+            if isinstance(inner, Mapping) and str(inner.get("op", "")) == "b_and" and len(list(inner.get("args", ()))) == 2:
+                a, b = inner["args"][0], inner["args"][1]
+                if (_is_bnot_of(rargs[0], a) and _is_bnot_of(rargs[1], b)) or (
+                    _is_bnot_of(rargs[0], b) and _is_bnot_of(rargs[1], a)
+                ):
+                    return True
+
+        elif rule_id == "bool_xor_to_and_or" and lop == "b_or" and rop == "b_xor" and len(largs) == 2 and len(rargs) == 2:
+            x, y = rargs[0], rargs[1]
+            if all(isinstance(ch, Mapping) and str(ch.get("op", "")) == "b_and" and len(list(ch.get("args", ()))) == 2 for ch in largs):
+                b0, b1 = largs[0]["args"], largs[1]["args"]
+                if (_is_xor_branch_pair(b0, x, y) and _is_xor_branch_pair(b1, y, x)) or (
+                    _is_xor_branch_pair(b1, x, y) and _is_xor_branch_pair(b0, y, x)
+                ):
+                    return True
+
+        elif rule_id == "bool_xnor_to_not_xor" and lop == "b_or" and rop == "b_not" and len(largs) == 2 and len(rargs) == 1:
+            inner = rargs[0]
+            if (
+                isinstance(inner, Mapping)
+                and str(inner.get("op", "")) == "b_xor"
+                and len(list(inner.get("args", ()))) == 2
+                and all(isinstance(ch, Mapping) and str(ch.get("op", "")) == "b_and" and len(list(ch.get("args", ()))) == 2 for ch in largs)
+            ):
+                x, y = inner["args"][0], inner["args"][1]
+                b0, b1 = largs[0]["args"], largs[1]["args"]
+                if (_is_xnor_pos_pair(b0, x, y) and _is_xnor_neg_pair(b1, x, y)) or (
+                    _is_xnor_pos_pair(b1, x, y) and _is_xnor_neg_pair(b0, x, y)
+                ):
+                    return True
     return False
 
 
@@ -890,17 +1433,25 @@ def verify_rewrite_proof_chain_standalone(
         rhs = step.get("rhs_expr")
         if not isinstance(lhs, Mapping) or not isinstance(rhs, Mapping):
             raise IndependentAuditError(f"Rewrite step {idx}: lhs_expr/rhs_expr must be expression mappings.")
-        if independent_canonical_bytes(lhs) != cur_bytes:
+        lhs_bytes = independent_canonical_bytes(lhs)
+        if lhs_bytes != cur_bytes:
             raise IndependentAuditError(f"Rewrite step {idx}: lhs_expr does not match current chain expression.")
-        expected_step_dg = independent_domain_digest(
-            "vld.rewrite-proof-step.v1",
-            {"lhs_expr": lhs, "rhs_expr": rhs, "rule_id": rule_id, "step_index": idx},
+        rhs_bytes = independent_canonical_bytes(rhs)
+        # Fast exact digest using already-serialized lhs_bytes and rhs_bytes (byte-identical to independent_domain_digest!)
+        rule_b = independent_canonical_bytes(rule_id)
+        idx_b = str(idx).encode("ascii")
+        step_canon = (
+            b'{"lhs_expr":' + lhs_bytes
+            + b',"rhs_expr":' + rhs_bytes
+            + b',"rule_id":' + rule_b
+            + b',"step_index":' + idx_b + b"}"
         )
+        expected_step_dg = hashlib.sha256(b"vld.rewrite-proof-step.v1\x00" + step_canon).hexdigest()
         if str(step.get("step_digest", "")) != expected_step_dg:
             raise IndependentAuditError(f"Rewrite step {idx}: tampered step_digest.")
         if not _check_atomic_rewrite_rule(rule_id, lhs, rhs):
             raise IndependentAuditError(f"Rewrite step {idx}: unsound or invalid rewrite under rule {rule_id!r}.")
-        cur_bytes = independent_canonical_bytes(rhs)
+        cur_bytes = rhs_bytes
         rules_used.append(rule_id)
 
     if cur_bytes != tgt_bytes:
@@ -1126,6 +1677,108 @@ def verify_precision_decision_bundle_standalone(bundle: Mapping[str, Any]) -> di
     }
 
 
+def _compute_circuit_metrics_standalone(outputs: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+    """Independently compute exact tree and shared-DAG gate/node metrics for a multi-output circuit."""
+    tree_nodes = 0
+    tree_gates = 0
+    max_depth = 0
+    seen_all: dict[bytes, str] = {}
+    op_counts: dict[str, int] = {}
+
+    def _walk(node: Mapping[str, Any]) -> int:
+        nonlocal tree_nodes, tree_gates
+        op = str(node.get("op", ""))
+        args = list(node.get("args", ()))
+        tree_nodes += 1
+        if op in _GATE_OPS:
+            tree_gates += 1
+        key = independent_canonical_bytes(node)
+        if key not in seen_all:
+            seen_all[key] = op
+            if op in _GATE_OPS:
+                op_counts[op] = op_counts.get(op, 0) + 1
+        if not args:
+            return 0
+        child_depths = [_walk(ch) for ch in args]
+        return (1 if op in _GATE_OPS else 0) + max(child_depths)
+
+    for out_name in sorted(outputs.keys()):
+        d = _walk(outputs[out_name])
+        max_depth = max(max_depth, d)
+
+    dag_nodes = len(seen_all)
+    dag_gates = sum(1 for op in seen_all.values() if op in _GATE_OPS)
+    return {
+        "dag_gates": dag_gates,
+        "dag_nodes": dag_nodes,
+        "max_depth": max_depth,
+        "op_histogram": dict(sorted(op_counts.items())),
+        "tree_gates": tree_gates,
+        "tree_nodes": tree_nodes,
+    }
+
+
+def verify_circuit_optimization_certificate_standalone(cert: Mapping[str, Any]) -> dict[str, Any]:
+    """Independently verify a `vld.egraph-circuit-proof.v1` circuit optimization certificate without trusting the e-graph."""
+    if not isinstance(cert, Mapping):
+        raise IndependentAuditError("Circuit optimization certificate must be a mapping.")
+    if cert.get("schema") != "vld.egraph-circuit-proof.v1":
+        raise IndependentAuditError(f"Unsupported circuit proof schema {cert.get('schema')!r}.")
+
+    circuit_id = str(cert.get("circuit_id", ""))
+    if not circuit_id:
+        raise IndependentAuditError("Missing circuit_id in circuit proof certificate.")
+    inputs = cert.get("inputs")
+    if not isinstance(inputs, list) or any(not isinstance(v, str) or not v for v in inputs):
+        raise IndependentAuditError("Circuit proof inputs must be a list of non-empty variable names.")
+    src_outs = cert.get("source_outputs")
+    opt_outs = cert.get("optimized_outputs")
+    proof_chains = cert.get("proof_chains")
+    if not isinstance(src_outs, Mapping) or not isinstance(opt_outs, Mapping) or not isinstance(proof_chains, Mapping):
+        raise IndependentAuditError("source_outputs, optimized_outputs, and proof_chains must be mappings.")
+    if not src_outs or set(src_outs.keys()) != set(opt_outs.keys()) or set(src_outs.keys()) != set(proof_chains.keys()):
+        raise IndependentAuditError("Output key mismatch between source_outputs, optimized_outputs, and proof_chains.")
+
+    total_steps = 0
+    rules_histogram: dict[str, int] = {}
+    for out_name in sorted(src_outs.keys()):
+        steps = proof_chains[out_name]
+        if not isinstance(steps, Sequence) or isinstance(steps, (str, bytes)):
+            raise IndependentAuditError(f"Output {out_name!r}: proof_chain must be a sequence.")
+        res = verify_rewrite_proof_chain_standalone(src_outs[out_name], opt_outs[out_name], steps)
+        total_steps += int(res["steps_verified"])
+        for r in res["rules_verified"]:
+            base_rule = r.split(":")[-1]
+            rules_histogram[base_rule] = rules_histogram.get(base_rule, 0) + 1
+
+    recomputed_pre = _compute_circuit_metrics_standalone(src_outs)
+    recomputed_post = _compute_circuit_metrics_standalone(opt_outs)
+    if independent_canonical_bytes(cert.get("pre_metrics")) != independent_canonical_bytes(recomputed_pre):
+        raise IndependentAuditError("Declared pre_metrics disagrees with independently recomputed metrics.")
+    if independent_canonical_bytes(cert.get("post_metrics")) != independent_canonical_bytes(recomputed_post):
+        raise IndependentAuditError("Declared post_metrics disagrees with independently recomputed metrics.")
+    if recomputed_post["dag_gates"] > recomputed_pre["dag_gates"] and recomputed_post["tree_gates"] > recomputed_pre["tree_gates"]:
+        raise IndependentAuditError("Optimized circuit regressed in both DAG and tree gate counts.")
+
+    unsigned = {k: v for k, v in cert.items() if k != "certificate_digest"}
+    expected_dg = independent_domain_digest("vld.egraph-circuit-proof.v1", unsigned)
+    if str(cert.get("certificate_digest", "")) != expected_dg:
+        raise IndependentAuditError("Circuit optimization certificate_digest mismatch.")
+
+    return {
+        "certificate_digest": expected_dg,
+        "circuit_id": circuit_id,
+        "outputs_verified": len(src_outs),
+        "post_dag_gates": recomputed_post["dag_gates"],
+        "post_tree_gates": recomputed_post["tree_gates"],
+        "pre_dag_gates": recomputed_pre["dag_gates"],
+        "pre_tree_gates": recomputed_pre["tree_gates"],
+        "rules_histogram": dict(sorted(rules_histogram.items())),
+        "status": "VERIFIED",
+        "total_proof_steps": total_steps,
+    }
+
+
 __all__ = [
     "GENESIS_DIGEST",
     "IndependentAuditError",
@@ -1133,6 +1786,7 @@ __all__ = [
     "independent_canonical_bytes",
     "independent_domain_digest",
     "independent_parse_strict_json",
+    "verify_circuit_optimization_certificate_standalone",
     "verify_continuity_receipt_chain_standalone",
     "verify_precision_decision_bundle_standalone",
     "verify_quorum_certificate_standalone",

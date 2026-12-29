@@ -31,14 +31,14 @@ authority policy $\mathcal{A}$, and external effect discipline $\mathcal{E}_{\te
 
 from __future__ import annotations
 
+import hashlib
+import time
 from collections import deque
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from enum import Enum
 from fractions import Fraction
-import hashlib
-import math
-import time
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any
 from urllib.request import Request, urlopen
 
 from vld.authority import (
@@ -47,7 +47,7 @@ from vld.authority import (
     QuorumMembership,
     build_ed25519_quorum_identities,
 )
-from vld.canonical import canonical_bytes, canonical_json, domain_digest, parse_strict_json
+from vld.canonical import canonical_json, domain_digest, parse_strict_json
 from vld.continuous import ContinuousStageSpec, ContinuousVirtualSystem
 from vld.ground import NavigationCostVector, VirtualGroundSpec
 from vld.independent_audit import (
@@ -91,6 +91,8 @@ class IntentExpr:
     op: str
     args: tuple[IntentExpr, ...] = ()
     params: Mapping[str, Any] = ()  # normalized in __post_init__
+    _canon_json_cache: str = field(default="", init=False, repr=False, compare=False, hash=False)
+    _digest_cache: str = field(default="", init=False, repr=False, compare=False, hash=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.op, str) or not self.op.strip():
@@ -99,9 +101,12 @@ class IntentExpr:
             object.__setattr__(self, "args", tuple(self.args))
             if any(not isinstance(a, IntentExpr) for a in self.args):
                 raise IntentionCompilerError("IntentExpr args must be IntentExpr instances.")
-        raw_p = dict(self.params) if isinstance(self.params, Mapping) else dict(self.params)
-        norm_p = parse_strict_json(canonical_json(raw_p))
-        object.__setattr__(self, "params", norm_p)
+        if not self.params:
+            object.__setattr__(self, "params", {})
+        else:
+            raw_p = dict(self.params)
+            norm_p = parse_strict_json(canonical_json(raw_p))
+            object.__setattr__(self, "params", norm_p)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -119,8 +124,28 @@ class IntentExpr:
         )
 
     @property
+    def _canonical_json(self) -> str:
+        cached = self._canon_json_cache
+        if cached:
+            return cached
+        args_s = ",".join(a._canonical_json for a in self.args)
+        op_s = canonical_json(self.op)
+        par_s = "{}" if not self.params else canonical_json(self.params)
+        s = f'{{"args":[{args_s}],"op":{op_s},"params":{par_s}}}'
+        object.__setattr__(self, "_canon_json_cache", s)
+        return s
+
+    @property
     def expr_digest(self) -> str:
-        return domain_digest("vld.intent-expr.v1", self.to_dict())
+        cached = self._digest_cache
+        if cached:
+            return cached
+        h = hashlib.sha256()
+        h.update(b"vld.intent-expr.v1\x00")
+        h.update(self._canonical_json.encode("utf-8"))
+        dg = h.hexdigest()
+        object.__setattr__(self, "_digest_cache", dg)
+        return dg
 
     # Ergonomic constructors
     @classmethod
@@ -191,6 +216,70 @@ class IntentExpr:
     @classmethod
     def http_slice(cls, url: str, *, offset: int, length: int) -> IntentExpr:
         return cls("http_slice", (), {"length": int(length), "offset": int(offset), "url": str(url)})
+
+    # Boolean / ANF circuit IR constructors
+    @classmethod
+    def b_const(cls, value: int) -> IntentExpr:
+        if type(value) is not int or value not in (0, 1):
+            raise IntentionCompilerError(f"b_const value must be strict int 0 or 1, got {value!r}.")
+        return cls("b_const", (), {"value": value})
+
+    @classmethod
+    def b_var(cls, name: str) -> IntentExpr:
+        if not isinstance(name, str) or not name.strip():
+            raise IntentionCompilerError("b_var name must be a non-empty string.")
+        return cls("b_var", (), {"name": name})
+
+    @classmethod
+    def b_not(cls, child: IntentExpr) -> IntentExpr:
+        return cls("b_not", (child,), {})
+
+    @classmethod
+    def b_and(cls, lhs: IntentExpr, rhs: IntentExpr) -> IntentExpr:
+        return cls("b_and", (lhs, rhs), {})
+
+    @classmethod
+    def b_or(cls, lhs: IntentExpr, rhs: IntentExpr) -> IntentExpr:
+        return cls("b_or", (lhs, rhs), {})
+
+    @classmethod
+    def b_xor(cls, lhs: IntentExpr, rhs: IntentExpr) -> IntentExpr:
+        return cls("b_xor", (lhs, rhs), {})
+
+    @classmethod
+    def b_mux(cls, sel: IntentExpr, hi: IntentExpr, lo: IntentExpr) -> IntentExpr:
+        return cls("b_mux", (sel, hi, lo), {})
+
+    # Zero-float Q16.16 piecewise-affine circuit IR constructors
+    @classmethod
+    def q16_const(cls, value_q16: int) -> IntentExpr:
+        if type(value_q16) is not int or value_q16 < -(1 << 31) or value_q16 > (1 << 31) - 1:
+            raise IntentionCompilerError(f"q16_const value_q16 out of signed int32 range: {value_q16!r}.")
+        return cls("q16_const", (), {"value_q16": value_q16})
+
+    @classmethod
+    def q16_var(cls, name: str) -> IntentExpr:
+        if not isinstance(name, str) or not name.strip():
+            raise IntentionCompilerError("q16_var name must be a non-empty string.")
+        return cls("q16_var", (), {"name": name})
+
+    @classmethod
+    def q16_neg(cls, child: IntentExpr) -> IntentExpr:
+        return cls("q16_neg", (child,), {})
+
+    @classmethod
+    def q16_add(cls, lhs: IntentExpr, rhs: IntentExpr) -> IntentExpr:
+        return cls("q16_add", (lhs, rhs), {})
+
+    @classmethod
+    def q16_mul_const(cls, child: IntentExpr, *, weight_q16: int) -> IntentExpr:
+        if type(weight_q16) is not int or weight_q16 < -(1 << 31) or weight_q16 > (1 << 31) - 1:
+            raise IntentionCompilerError(f"q16_mul_const weight_q16 out of signed int32 range: {weight_q16!r}.")
+        return cls("q16_mul_const", (child,), {"weight_q16": weight_q16})
+
+    @classmethod
+    def q16_relu(cls, child: IntentExpr) -> IntentExpr:
+        return cls("q16_relu", (child,), {})
 
 
 @dataclass(frozen=True, slots=True)
@@ -301,6 +390,32 @@ class RewriteProofStep:
             "step_index": self.step_index,
         }
 
+    @classmethod
+    def _from_intent_exprs(
+        cls,
+        *,
+        step_index: int,
+        rule_id: str,
+        lhs_expr: IntentExpr,
+        rhs_expr: IntentExpr,
+    ) -> RewriteProofStep:
+        """Fast constructive builder using cached canonical JSON (verified independently by caller)."""
+        lhs_d = lhs_expr.to_dict()
+        rhs_d = rhs_expr.to_dict()
+        rule_s = canonical_json(rule_id)
+        step_canon = (
+            f'{{"lhs_expr":{lhs_expr._canonical_json},"rhs_expr":{rhs_expr._canonical_json},'
+            f'"rule_id":{rule_s},"step_index":{step_index}}}'
+        ).encode()
+        dg = hashlib.sha256(b"vld.rewrite-proof-step.v1\x00" + step_canon).hexdigest()
+        obj = object.__new__(cls)
+        object.__setattr__(obj, "step_index", step_index)
+        object.__setattr__(obj, "rule_id", rule_id)
+        object.__setattr__(obj, "lhs_expr", lhs_d)
+        object.__setattr__(obj, "rhs_expr", rhs_d)
+        object.__setattr__(obj, "step_digest", dg)
+        return obj
+
 
 def _affine_power_mod(a: int, b: int, steps: int, modulus: int) -> tuple[int, int]:
     r"""Exact $O(\log n)$ affine monoid exponentiation $(a, b)^n \bmod m$ for arbitrary $\gcd(a-1, m)$."""
@@ -338,6 +453,7 @@ class ProofProducingEGraph:
         self._expr_by_digest: dict[str, IntentExpr] = {}
         self._parent: dict[str, str] = {}
         self._proof_adj: dict[str, list[tuple[str, str]]] = {}
+        self._ast_size_cache: dict[str, int] = {}
 
     def _find(self, dg: str) -> str:
         root = dg
@@ -351,14 +467,22 @@ class ProofProducingEGraph:
         return root
 
     def add_expr(self, expr: IntentExpr) -> str:
-        for child in expr.args:
-            self.add_expr(child)
         dg = expr.expr_digest
-        if dg not in self._expr_by_digest:
-            self._expr_by_digest[dg] = expr
-            self._parent[dg] = dg
-            self._proof_adj[dg] = []
+        if dg in self._expr_by_digest:
+            return dg
+        child_sizes = 0
+        for child in expr.args:
+            c_dg = self.add_expr(child)
+            child_sizes += self._ast_size_cache[c_dg]
+        self._expr_by_digest[dg] = expr
+        self._parent[dg] = dg
+        self._proof_adj[dg] = []
+        self._ast_size_cache[dg] = 1 + child_sizes
         return dg
+
+    def ast_size(self, expr: IntentExpr) -> int:
+        dg = self.add_expr(expr)
+        return self._ast_size_cache[dg]
 
     def union_with_rule(self, lhs: IntentExpr, rhs: IntentExpr, rule_id: str) -> bool:
         d1 = self.add_expr(lhs)
@@ -378,13 +502,322 @@ class ProofProducingEGraph:
             changed = True
         return changed
 
-    def saturate(self, max_rounds: int = 8) -> int:
-        """Apply admitted algebraic & congruence rewrites until fixpoint or `max_rounds`."""
+    @staticmethod
+    def _i32_clamp(x: int) -> int:
+        if x > (1 << 31) - 1:
+            return (1 << 31) - 1
+        if x < -(1 << 31):
+            return -(1 << 31)
+        return x
+
+    @classmethod
+    def _q16_mul_tie_even(cls, a: int, b: int) -> int:
+        prod = a * b
+        neg = prod < 0
+        ap = -prod if neg else prod
+        q = ap >> 16
+        rem = ap & 0xFFFF
+        if rem > 0x8000 or (rem == 0x8000 and (q & 1) == 1):
+            q += 1
+        return cls._i32_clamp(-q if neg else q)
+
+    def _apply_boolean_and_q16_rules(self, expr: IntentExpr) -> int:
+        """Apply sound local Boolean/ANF & Q16.16 algebraic simplification rules to `expr`."""
+        op = expr.op
+        par = expr.params
+        added = 0
+
+        # --- Q16.16 piecewise-affine rules ---
+        if op == "q16_mul_const" and len(expr.args) == 1:
+            w = par.get("weight_q16")
+            if type(w) is int:
+                if w == 65536 and self.union_with_rule(expr, expr.args[0], "q16_ternary_mul_pos") or w == -65536 and self.union_with_rule(expr, IntentExpr.q16_neg(expr.args[0]), "q16_ternary_mul_neg") or w == 0 and self.union_with_rule(expr, IntentExpr.q16_const(0), "q16_ternary_mul_zero"):
+                    added += 1
+                if expr.args[0].op == "q16_const":
+                    c0 = expr.args[0].params.get("value_q16")
+                    if type(c0) is int:
+                        folded = IntentExpr.q16_const(self._q16_mul_tie_even(w, c0))
+                        if self.union_with_rule(expr, folded, "q16_const_fold_mul"):
+                            added += 1
+            return added
+
+        if op == "q16_add" and len(expr.args) == 2:
+            a0, a1 = expr.args[0], expr.args[1]
+            v1 = a1.params.get("value_q16") if a1.op == "q16_const" else None
+            if type(v1) is int and v1 == 0 and self.union_with_rule(expr, a0, "q16_add_zero_right"):
+                added += 1
+            v0 = a0.params.get("value_q16") if a0.op == "q16_const" else None
+            if type(v0) is int and v0 == 0 and self.union_with_rule(expr, a1, "q16_add_zero_left"):
+                added += 1
+            if type(v0) is int and type(v1) is int:
+                folded = IntentExpr.q16_const(self._i32_clamp(v0 + v1))
+                if self.union_with_rule(expr, folded, "q16_const_fold_add"):
+                    added += 1
+            return added
+
+        if op == "q16_neg" and len(expr.args) == 1:
+            ch = expr.args[0]
+            if ch.op == "q16_const":
+                c0 = ch.params.get("value_q16")
+                if type(c0) is int and self.union_with_rule(expr, IntentExpr.q16_const(self._i32_clamp(-c0)), "q16_const_fold_neg"):
+                    added += 1
+            elif (
+                ch.op == "q16_neg"
+                and len(ch.args) == 1
+                and ch.args[0].op == "q16_relu"
+                and self.union_with_rule(expr, ch.args[0], "q16_double_neg_relu")
+            ):
+                added += 1
+            return added
+
+        if op == "q16_relu" and len(expr.args) == 1:
+            ch = expr.args[0]
+            if ch.op == "q16_relu" and self.union_with_rule(expr, ch, "q16_relu_idempotent"):
+                added += 1
+            elif ch.op == "q16_const":
+                c0 = ch.params.get("value_q16")
+                if type(c0) is int and self.union_with_rule(expr, IntentExpr.q16_const(max(0, c0)), "q16_const_fold_relu"):
+                    added += 1
+            elif (
+                ch.op == "q16_neg"
+                and len(ch.args) == 1
+                and ch.args[0].op == "q16_relu"
+                and self.union_with_rule(expr, IntentExpr.q16_const(0), "q16_neg_relu_zero")
+            ) or (
+                ch.op == "q16_add"
+                and len(ch.args) == 2
+                and ch.args[0].op == "q16_relu"
+                and ch.args[1].op == "q16_relu"
+                and self.union_with_rule(expr, ch, "q16_relu_sum_relu")
+            ):
+                added += 1
+            return added
+
+        # --- Boolean / ANF circuit simplification rules ---
+        if op == "b_not" and len(expr.args) == 1:
+            ch = expr.args[0]
+            if ch.op == "b_const":
+                cv = ch.params.get("value")
+                if type(cv) is int and cv in (0, 1) and self.union_with_rule(expr, IntentExpr.b_const(1 - cv), "bool_const_fold_not"):
+                    added += 1
+            elif ch.op == "b_not" and len(ch.args) == 1 and self.union_with_rule(expr, ch.args[0], "bool_double_not"):
+                added += 1
+            elif ch.op == "b_or" and len(ch.args) == 2 and ch.args[0].op == "b_not" and ch.args[1].op == "b_not":
+                dm = IntentExpr.b_and(IntentExpr.b_not(ch.args[0]), IntentExpr.b_not(ch.args[1]))
+                if self.union_with_rule(expr, dm, "bool_demorgan_not_or"):
+                    added += 1
+            elif ch.op == "b_and" and len(ch.args) == 2 and ch.args[0].op == "b_not" and ch.args[1].op == "b_not":
+                dm = IntentExpr.b_or(IntentExpr.b_not(ch.args[0]), IntentExpr.b_not(ch.args[1]))
+                if self.union_with_rule(expr, dm, "bool_demorgan_not_and"):
+                    added += 1
+            return added
+
+        if op == "b_and" and len(expr.args) == 2:
+            a, b = expr.args[0], expr.args[1]
+            va = a.params.get("value") if a.op == "b_const" else None
+            vb = b.params.get("value") if b.op == "b_const" else None
+            if (va == 0 or vb == 0) and self.union_with_rule(expr, IntentExpr.b_const(0), "bool_const_fold_and"):
+                added += 1
+            if va == 1 and self.union_with_rule(expr, b, "bool_const_fold_and"):
+                added += 1
+            if vb == 1 and self.union_with_rule(expr, a, "bool_const_fold_and"):
+                added += 1
+            if a.expr_digest == b.expr_digest and self.union_with_rule(expr, a, "bool_and_idemp"):
+                added += 1
+            if (
+                (a.op == "b_not" and a.args[0].expr_digest == b.expr_digest)
+                or (b.op == "b_not" and b.args[0].expr_digest == a.expr_digest)
+            ) and self.union_with_rule(expr, IntentExpr.b_const(0), "bool_and_complement"):
+                added += 1
+            for x, other in ((a, b), (b, a)):
+                if other.op == "b_or" and len(other.args) == 2:
+                    o0, o1 = other.args[0], other.args[1]
+                    if (o0.expr_digest == x.expr_digest or o1.expr_digest == x.expr_digest) and self.union_with_rule(
+                        expr, x, "bool_and_absorb"
+                    ):
+                        added += 1
+                    for neg_p, rem in ((o0, o1), (o1, o0)):
+                        if (
+                            (neg_p.op == "b_not" and neg_p.args[0].expr_digest == x.expr_digest)
+                            or (x.op == "b_not" and x.args[0].expr_digest == neg_p.expr_digest)
+                        ) and self.union_with_rule(expr, IntentExpr.b_and(x, rem), "bool_and_complement_absorb"):
+                            added += 1
+                if (
+                    other.op == "b_and"
+                    and len(other.args) == 2
+                    and (other.args[0].expr_digest == x.expr_digest or other.args[1].expr_digest == x.expr_digest)
+                    and self.union_with_rule(expr, other, "bool_and_idemp_assoc")
+                ):
+                    added += 1
+            if a.op == "b_or" and b.op == "b_or" and len(a.args) == 2 and len(b.args) == 2:
+                for i in (0, 1):
+                    for j in (0, 1):
+                        if a.args[i].expr_digest == b.args[j].expr_digest:
+                            factored = IntentExpr.b_or(a.args[i], IntentExpr.b_and(a.args[1 - i], b.args[1 - j]))
+                            if self.union_with_rule(expr, factored, "bool_factor_or_over_and"):
+                                added += 1
+            return added
+
+        if op == "b_or" and len(expr.args) == 2:
+            a, b = expr.args[0], expr.args[1]
+            va = a.params.get("value") if a.op == "b_const" else None
+            vb = b.params.get("value") if b.op == "b_const" else None
+            if (va == 1 or vb == 1) and self.union_with_rule(expr, IntentExpr.b_const(1), "bool_const_fold_or"):
+                added += 1
+            if va == 0 and self.union_with_rule(expr, b, "bool_const_fold_or"):
+                added += 1
+            if vb == 0 and self.union_with_rule(expr, a, "bool_const_fold_or"):
+                added += 1
+            if a.expr_digest == b.expr_digest and self.union_with_rule(expr, a, "bool_or_idemp"):
+                added += 1
+            if (
+                (a.op == "b_not" and a.args[0].expr_digest == b.expr_digest)
+                or (b.op == "b_not" and b.args[0].expr_digest == a.expr_digest)
+            ) and self.union_with_rule(expr, IntentExpr.b_const(1), "bool_or_complement"):
+                added += 1
+            for x, other in ((a, b), (b, a)):
+                if other.op == "b_and" and len(other.args) == 2:
+                    o0, o1 = other.args[0], other.args[1]
+                    if (o0.expr_digest == x.expr_digest or o1.expr_digest == x.expr_digest) and self.union_with_rule(
+                        expr, x, "bool_or_absorb"
+                    ):
+                        added += 1
+                    for neg_p, rem in ((o0, o1), (o1, o0)):
+                        if (
+                            (neg_p.op == "b_not" and neg_p.args[0].expr_digest == x.expr_digest)
+                            or (x.op == "b_not" and x.args[0].expr_digest == neg_p.expr_digest)
+                        ) and self.union_with_rule(expr, IntentExpr.b_or(x, rem), "bool_or_complement_absorb"):
+                            added += 1
+                if (
+                    other.op == "b_or"
+                    and len(other.args) == 2
+                    and (other.args[0].expr_digest == x.expr_digest or other.args[1].expr_digest == x.expr_digest)
+                    and self.union_with_rule(expr, other, "bool_or_idemp_assoc")
+                ):
+                    added += 1
+            if a.op == "b_and" and b.op == "b_and" and len(a.args) == 2 and len(b.args) == 2:
+                for i in (0, 1):
+                    for j in (0, 1):
+                        if a.args[i].expr_digest == b.args[j].expr_digest:
+                            factored = IntentExpr.b_and(a.args[i], IntentExpr.b_or(a.args[1 - i], b.args[1 - j]))
+                            if self.union_with_rule(expr, factored, "bool_factor_and_over_or"):
+                                added += 1
+                for i in (0, 1):
+                    for j in (0, 1):
+                        if (
+                            a.args[1 - i].op == "b_not"
+                            and b.args[1 - j].op == "b_not"
+                            and a.args[1 - i].args[0].expr_digest == b.args[j].expr_digest
+                            and b.args[1 - j].args[0].expr_digest == a.args[i].expr_digest
+                        ):
+                            x_e, y_e = a.args[i], b.args[j]
+                            if x_e.expr_digest > y_e.expr_digest:
+                                x_e, y_e = y_e, x_e
+                            if self.union_with_rule(expr, IntentExpr.b_xor(x_e, y_e), "bool_xor_to_and_or"):
+                                added += 1
+                for pos_and, neg_and in ((a, b), (b, a)):
+                    if neg_and.args[0].op == "b_not" and neg_and.args[1].op == "b_not":
+                        nx, ny = neg_and.args[0].args[0], neg_and.args[1].args[0]
+                        p0, p1 = pos_and.args[0], pos_and.args[1]
+                        if (p0.expr_digest == nx.expr_digest and p1.expr_digest == ny.expr_digest) or (
+                            p0.expr_digest == ny.expr_digest and p1.expr_digest == nx.expr_digest
+                        ):
+                            x_e, y_e = (p0, p1) if p0.expr_digest <= p1.expr_digest else (p1, p0)
+                            if self.union_with_rule(expr, IntentExpr.b_not(IntentExpr.b_xor(x_e, y_e)), "bool_xnor_to_not_xor"):
+                                added += 1
+            return added
+
+        if op == "b_xor" and len(expr.args) == 2:
+            a, b = expr.args[0], expr.args[1]
+            va = a.params.get("value") if a.op == "b_const" else None
+            vb = b.params.get("value") if b.op == "b_const" else None
+            if va == 0 and self.union_with_rule(expr, b, "bool_const_fold_xor"):
+                added += 1
+            if vb == 0 and self.union_with_rule(expr, a, "bool_const_fold_xor"):
+                added += 1
+            if va == 1 and vb == 1 and self.union_with_rule(expr, IntentExpr.b_const(0), "bool_const_fold_xor"):
+                added += 1
+            if va == 1 and vb is None and self.union_with_rule(expr, IntentExpr.b_not(b), "bool_xor_one_to_not"):
+                added += 1
+            if vb == 1 and va is None and self.union_with_rule(expr, IntentExpr.b_not(a), "bool_xor_one_to_not"):
+                added += 1
+            if a.expr_digest == b.expr_digest and self.union_with_rule(expr, IntentExpr.b_const(0), "bool_xor_cancel"):
+                added += 1
+            if (
+                (a.op == "b_not" and a.args[0].expr_digest == b.expr_digest)
+                or (b.op == "b_not" and b.args[0].expr_digest == a.expr_digest)
+            ) and self.union_with_rule(expr, IntentExpr.b_const(1), "bool_xor_complement"):
+                added += 1
+            for single, pair in ((a, b), (b, a)):
+                if (
+                    pair.op == "b_xor"
+                    and len(pair.args) == 2
+                    and (
+                        (
+                            pair.args[0].expr_digest == single.expr_digest
+                            and self.union_with_rule(expr, pair.args[1], "bool_xor_cancel_assoc")
+                        )
+                        or (
+                            pair.args[1].expr_digest == single.expr_digest
+                            and self.union_with_rule(expr, pair.args[0], "bool_xor_cancel_assoc")
+                        )
+                    )
+                ):
+                    added += 1
+            if a.op == "b_and" and b.op == "b_and" and len(a.args) == 2 and len(b.args) == 2:
+                for i in (0, 1):
+                    for j in (0, 1):
+                        if a.args[i].expr_digest == b.args[j].expr_digest:
+                            factored = IntentExpr.b_and(a.args[i], IntentExpr.b_xor(a.args[1 - i], b.args[1 - j]))
+                            if self.union_with_rule(expr, factored, "bool_factor_and_over_xor"):
+                                added += 1
+            return added
+
+        if op == "b_mux" and len(expr.args) == 3:
+            sel, hi, lo = expr.args[0], expr.args[1], expr.args[2]
+            vs = sel.params.get("value") if sel.op == "b_const" else None
+            vh = hi.params.get("value") if hi.op == "b_const" else None
+            vl = lo.params.get("value") if lo.op == "b_const" else None
+            if (vs == 1 and self.union_with_rule(expr, hi, "bool_mux_const_sel")) or (
+                vs == 0 and self.union_with_rule(expr, lo, "bool_mux_const_sel")
+            ):
+                added += 1
+            if hi.expr_digest == lo.expr_digest and self.union_with_rule(expr, hi, "bool_mux_same_branch"):
+                added += 1
+            mux_targets = (
+                (vh == 1 and vl == 0, sel),
+                (vh == 0 and vl == 1, IntentExpr.b_not(sel)),
+                (vh == 1 and vl is None, IntentExpr.b_or(sel, lo)),
+                (vl == 0 and vh is None, IntentExpr.b_and(sel, hi)),
+                (vh == 0 and vl is None, IntentExpr.b_and(IntentExpr.b_not(sel), lo)),
+                (vl == 1 and vh is None, IntentExpr.b_or(IntentExpr.b_not(sel), hi)),
+            )
+            for cond, tgt in mux_targets:
+                if cond:
+                    if self.union_with_rule(expr, tgt, "bool_mux_to_gate"):
+                        added += 1
+                    break
+            return added
+
+        return added
+
+    def saturate(
+        self,
+        max_rounds: int = 8,
+        *,
+        max_congruence_depth: int = 4,
+        max_nodes: int = 4096,
+    ) -> int:
+        """Apply admitted algebraic, Boolean/ANF, Q16 & congruence rewrites until fixpoint or `max_rounds`."""
         rewrites_added = 0
         for _ in range(max_rounds):
+            if len(self._expr_by_digest) >= max_nodes:
+                break
             round_delta = 0
             snapshot = list(self._expr_by_digest.values())
             for expr in snapshot:
+                if len(self._expr_by_digest) >= max_nodes:
+                    break
                 op = expr.op
                 par = expr.params
                 # 1. Iterative affine orbit -> O(log n) closed_orbit_jump
@@ -469,51 +902,20 @@ class ProofProducingEGraph:
                         if self.union_with_rule(expr, ranged, "internet_range_slice"):
                             round_delta += 1
 
-                # 6b. Zero-Float Q16.16 Ternary Multiplier Folding & ReLU Optimization (OPP_10)
-                elif op == "q16_mul_const" and len(expr.args) == 1:
-                    w = par.get("weight_q16")
-                    if type(w) is int:
-                        if w == 65536 and self.union_with_rule(expr, expr.args[0], "q16_ternary_mul_pos"):
-                            round_delta += 1
-                        elif w == -65536:
-                            negated = IntentExpr("q16_neg", (expr.args[0],), {})
-                            if self.union_with_rule(expr, negated, "q16_ternary_mul_neg"):
-                                round_delta += 1
-                        elif w == 0:
-                            zero_e = IntentExpr("q16_const", (), {"value_q16": 0})
-                            if self.union_with_rule(expr, zero_e, "q16_ternary_mul_zero"):
-                                round_delta += 1
-
-                elif op == "q16_add" and len(expr.args) == 2:
-                    a0, a1 = expr.args[0], expr.args[1]
-                    v1 = a1.params.get("value_q16") if a1.op == "q16_const" else None
-                    if type(v1) is int and v1 == 0 and self.union_with_rule(expr, a0, "q16_add_zero_right"):
-                        round_delta += 1
-                    v0 = a0.params.get("value_q16") if a0.op == "q16_const" else None
-                    if type(v0) is int and v0 == 0 and self.union_with_rule(expr, a1, "q16_add_zero_left"):
-                        round_delta += 1
-
-                elif (
-                    op == "q16_relu"
-                    and len(expr.args) == 1
-                    and expr.args[0].op == "q16_relu"
-                    and self.union_with_rule(expr, expr.args[0], "q16_relu_idempotent")
-                ):
-                    round_delta += 1
+                # 6b. Boolean/ANF & Zero-Float Q16.16 Algebraic Simplification
+                else:
+                    round_delta += self._apply_boolean_and_q16_rules(expr)
 
                 # 7. Congruence propagation on single-child rewrites (non-expanding, bounded depth)
-                def _ast_size(e: IntentExpr) -> int:
-                    return 1 + sum(_ast_size(ch) for ch in e.args)
-
                 for idx, child in enumerate(expr.args):
                     c_dg = child.expr_digest
-                    c_sz = _ast_size(child)
+                    c_sz = self._ast_size_cache[c_dg]
                     for nbr_dg, sub_rule in list(self._proof_adj.get(c_dg, ())):
-                        if sub_rule.count(":") >= 4:
+                        if sub_rule.count(":") >= max_congruence_depth:
+                            continue
+                        if self._ast_size_cache[nbr_dg] > c_sz:
                             continue
                         nbr_expr = self._expr_by_digest[nbr_dg]
-                        if _ast_size(nbr_expr) > c_sz:
-                            continue
                         new_args = list(expr.args)
                         new_args[idx] = nbr_expr
                         lifted = IntentExpr(expr.op, tuple(new_args), dict(expr.params))
@@ -533,7 +935,13 @@ class ProofProducingEGraph:
         ]
         return tuple(members)
 
-    def extract_proof_chain(self, source: IntentExpr, target: IntentExpr) -> tuple[RewriteProofStep, ...]:
+    def extract_proof_chain(
+        self,
+        source: IntentExpr,
+        target: IntentExpr,
+        *,
+        verify: bool = True,
+    ) -> tuple[RewriteProofStep, ...]:
         """Extract shortest constructive `RewriteProofStep` path via BFS over the proof graph."""
         s_dg = self.add_expr(source)
         t_dg = self.add_expr(target)
@@ -561,15 +969,16 @@ class ProofProducingEGraph:
             walk = p_dg
         raw_edges.reverse()
         steps = tuple(
-            RewriteProofStep(
+            RewriteProofStep._from_intent_exprs(
                 step_index=i,
                 rule_id=rule,
-                lhs_expr=self._expr_by_digest[lhs_dg].to_dict(),
-                rhs_expr=self._expr_by_digest[rhs_dg].to_dict(),
+                lhs_expr=self._expr_by_digest[lhs_dg],
+                rhs_expr=self._expr_by_digest[rhs_dg],
             )
             for i, (lhs_dg, rhs_dg, rule) in enumerate(raw_edges)
         )
-        verify_rewrite_proof_chain(source, target, steps)
+        if verify:
+            verify_rewrite_proof_chain(source, target, steps)
         return steps
 
 
@@ -1069,7 +1478,7 @@ class IntentionToRealizationCompiler:
                 quorum = QuorumLineageCoordinator(q_mem, q_members)
             else:
                 secs_used = {
-                    m: hashlib.sha256(f"hmac:{lin_id}:{m}".encode("utf-8")).digest() for m in m_ids
+                    m: hashlib.sha256(f"hmac:{lin_id}:{m}".encode()).digest() for m in m_ids
                 }
                 q_mem = QuorumMembership(lin_id, m_ids)
                 q_members = [QuorumAuthorityMember(m, secs_used[m]) for m in m_ids]
