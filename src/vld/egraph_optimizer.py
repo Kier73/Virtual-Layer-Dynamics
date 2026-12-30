@@ -1129,11 +1129,16 @@ class EGraphCircuitOptimizer:
 
             break
 
-        # If NO algebraic reduction fired on a >= 3-leaf AC tree, preserve the original
+        # If NO algebraic reduction fired on an AC tree, preserve the original
         # parenthesization so shared multi-fanout subexpressions (e.g. half-adder `a ^ b`
-        # inside `(a ^ b) ^ cin`) are NEVER broken apart!
+        # inside `(a ^ b) ^ cin`) are NEVER broken apart; only canonicalize small leaf
+        # pairs (`ast_size <= 5`) to enable CSE without lifting commutes through deep carry chains.
         if not reduced:
-            if len(leaves) == 2 and _expr_sort_key(expr.args[1]) < _expr_sort_key(expr.args[0]):
+            if (
+                len(leaves) == 2
+                and egraph.ast_size(expr) <= 5
+                and _expr_sort_key(expr.args[1]) < _expr_sort_key(expr.args[0])
+            ):
                 swapped = IntentExpr(op, (expr.args[1], expr.args[0]), {})
                 sw_steps: list[StepEdge] = []
                 return _record_edge(egraph, sw_steps, expr, swapped, "bool_commute"), sw_steps

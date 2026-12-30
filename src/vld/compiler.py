@@ -398,10 +398,28 @@ class RewriteProofStep:
         rule_id: str,
         lhs_expr: IntentExpr,
         rhs_expr: IntentExpr,
+        dict_cache: dict[str, dict[str, Any]] | None = None,
     ) -> RewriteProofStep:
-        """Fast constructive builder using cached canonical JSON (verified independently by caller)."""
-        lhs_d = lhs_expr.to_dict()
-        rhs_d = rhs_expr.to_dict()
+        """Fast constructive builder using cached canonical JSON & memoized DAG dicts."""
+        if dict_cache is not None:
+            def _to_d(e: IntentExpr) -> dict[str, Any]:
+                dg = e.expr_digest
+                hit = dict_cache.get(dg)
+                if hit is not None:
+                    return hit
+                res = {
+                    "args": [_to_d(a) for a in e.args],
+                    "op": e.op,
+                    "params": dict(e.params),
+                }
+                dict_cache[dg] = res
+                return res
+
+            lhs_d = _to_d(lhs_expr)
+            rhs_d = _to_d(rhs_expr)
+        else:
+            lhs_d = lhs_expr.to_dict()
+            rhs_d = rhs_expr.to_dict()
         rule_s = canonical_json(rule_id)
         step_canon = (
             f'{{"lhs_expr":{lhs_expr._canonical_json},"rhs_expr":{rhs_expr._canonical_json},'
@@ -968,12 +986,14 @@ class ProofProducingEGraph:
             raw_edges.append((p_dg, walk, rule))
             walk = p_dg
         raw_edges.reverse()
+        dict_cache: dict[str, dict[str, Any]] = {}
         steps = tuple(
             RewriteProofStep._from_intent_exprs(
                 step_index=i,
                 rule_id=rule,
                 lhs_expr=self._expr_by_digest[lhs_dg],
                 rhs_expr=self._expr_by_digest[rhs_dg],
+                dict_cache=dict_cache,
             )
             for i, (lhs_dg, rhs_dg, rule) in enumerate(raw_edges)
         )
