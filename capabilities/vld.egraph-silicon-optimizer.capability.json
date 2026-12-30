@@ -74,7 +74,8 @@
       "q16",
       "proof-carrying",
       "silicon"
-    ]
+    ],
+    "goal": "Optimize multi-output Boolean, ANF, and zero-float Q16.16 piecewise-affine circuits via ProofProducingEGraph equality saturation and emit independently verifiable rewrite proof certificates."
   },
   "invariants": [
     {
