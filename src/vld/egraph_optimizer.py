@@ -916,8 +916,9 @@ class EGraphCircuitOptimizer:
         cur, steps = _flatten_right_comb(egraph, expr, op)
         leaves = _spine_leaves(cur, op)
         if len(leaves) > self.max_ac_leaves:
-            return cur, steps
+            return expr, []
 
+        reduced = False
         loop_budget = max(self.max_factor_passes * 8, len(leaves) * 3)
         for _ in range(loop_budget):
             if cur.op != op:
@@ -939,6 +940,7 @@ class EGraphCircuitOptimizer:
                     egraph, cur, op, pair_pos, lambda p: _local_simplify_once(egraph, p)
                 )
                 steps.extend(p_steps)
+                reduced = True
                 continue
 
             # (b) Identical or complementary leaf pairs -> pick closest pair and reduce in place!
@@ -959,6 +961,7 @@ class EGraphCircuitOptimizer:
                     egraph, cur, op, i, lambda p: _local_simplify_once(egraph, p)
                 )
                 steps.extend(p_steps)
+                reduced = True
                 continue
 
             # (c) Absorption / complement absorption on b_or
@@ -1001,6 +1004,7 @@ class EGraphCircuitOptimizer:
 
                     cur, p_steps = _rewrite_adjacent_pair_at(egraph, cur, op, lo_idx, _do_absorb)
                     steps.extend(p_steps)
+                    reduced = True
                     continue
 
             # (d) Factoring common literals in b_or (SOP) and b_xor (ANF)
@@ -1092,6 +1096,7 @@ class EGraphCircuitOptimizer:
 
                     cur, p_steps = _rewrite_adjacent_pair_at(egraph, cur, op, i, _do_factor)
                     steps.extend(p_steps)
+                    reduced = True
                     continue
 
                 # Priority 3: pairwise XOR / XNOR recognition in `b_or`
@@ -1119,11 +1124,22 @@ class EGraphCircuitOptimizer:
                             egraph, cur, op, i, lambda p: _local_simplify_once(egraph, p)
                         )
                         steps.extend(p_steps)
+                        reduced = True
                         continue
 
             break
 
-        # Final canonical leaf sort on the spine for maximal global CSE across outputs!
+        # If NO algebraic reduction fired on a >= 3-leaf AC tree, preserve the original
+        # parenthesization so shared multi-fanout subexpressions (e.g. half-adder `a ^ b`
+        # inside `(a ^ b) ^ cin`) are NEVER broken apart!
+        if not reduced:
+            if len(leaves) == 2 and _expr_sort_key(expr.args[1]) < _expr_sort_key(expr.args[0]):
+                swapped = IntentExpr(op, (expr.args[1], expr.args[0]), {})
+                sw_steps: list[StepEdge] = []
+                return _record_edge(egraph, sw_steps, expr, swapped, "bool_commute"), sw_steps
+            return expr, []
+
+        # Final canonical leaf sort on reduced spine for maximal global CSE across outputs!
         if cur.op == op:
             cur, fl_steps = _flatten_right_comb(egraph, cur, op)
             steps.extend(fl_steps)
