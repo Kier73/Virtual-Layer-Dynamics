@@ -1,0 +1,34 @@
+name: VL Synaptic Bus — capability updates
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "capabilities/**"
+  pull_request:
+    paths:
+      - ".github/workflows/vl-synapse.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify the central reusable dispatcher is published
+        run: |
+          curl --fail --silent --show-error \
+            https://raw.githubusercontent.com/Kier73/In-Formation-Space/main/.github/workflows/vl-synapse-dispatch-reusable.yml \
+            | grep -q "workflow_call"
+
+  dispatch:
+    if: github.event_name == 'push'
+    uses: Kier73/In-Formation-Space/.github/workflows/vl-synapse-dispatch-reusable.yml@main
+    with:
+      source_repository: ${{ github.repository }}
+      source_sha: ${{ github.sha }}
+      source_branch: ${{ github.ref_name }}
+    secrets:
+      vl_synapse_token: ${{ secrets.VL_SYNAPSE_TOKEN }}
