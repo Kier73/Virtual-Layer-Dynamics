@@ -18,8 +18,8 @@
       "pythonpath": [
         "src"
       ],
-      "sha256": "1a5bd62a7b64711df3aa7ea7c09f7043ae155cd013dbd6d15eb744441f523c34",
-      "size_bytes": 63194
+      "sha256": "03153f9bb9db9792be9f4e41d702278f0335217e30a3ab0f9d4688358867d410",
+      "size_bytes": 63409
     },
     {
       "entrypoint": "vld.independent_audit:verify_circuit_optimization_certificate_standalone",
@@ -112,10 +112,10 @@
   },
   "provenance": {
     "digest_algorithm": "sha256",
-    "envelope_sha256": "13db6d0d16637e74ee4c0f325e0f4aada4a41199534a7bdc253bb06e72f0d28d",
+    "envelope_sha256": "0cb9d642d1f99f2c411d493aa9a1196adb15585db29a5b00fd78a3b710895a66",
     "producer": "vld.egraph_optimizer",
     "source_repository": "Virtual-Layer-Dynamics-main",
-    "source_revision": "10bc2af99d75a8131a5b732dc9002a23e9642be3"
+    "source_revision": "0fa0d43282595b10121fc979ca60dd093f8e9c79"
   },
   "resource_requirements": {
     "deterministic": true,
@@ -126,11 +126,11 @@
   },
   "schema": "vl.capability-envelope.v1",
   "source_repository": "Virtual-Layer-Dynamics-main",
-  "source_revision": "10bc2af99d75a8131a5b732dc9002a23e9642be3",
+  "source_revision": "0fa0d43282595b10121fc979ca60dd093f8e9c79",
   "verification_evidence": {
     "benchmark_circuit_id": "unfamiliar.hidden_mode_protocol.mealy_sop",
     "cse_shared_gate_nodes": 13,
-    "evidence_sha256": "a2d5acf9c6f27350cafbe1f42f397349a7f543b5f03679b6de14f41a354b6dad",
+    "evidence_sha256": "51b75589e7d183169566885e9c31ac7d721f7cf119973c9a143107809f1d5962",
     "failed_count": 0,
     "passed": true,
     "post_dag_gates": 102,
@@ -139,11 +139,12 @@
     "pre_tree_gates": 646,
     "standalone_audit_status": "VERIFIED",
     "status": "verified",
-    "total_proof_steps": 1500,
+    "total_proof_steps": 1480,
     "unknown_isa_dag_gates_pre_post": [
       196,
       190
     ],
+    "unknown_isa_proof_steps": 219,
     "unknown_isa_tree_gates_pre_post": [
       3815,
       1607
