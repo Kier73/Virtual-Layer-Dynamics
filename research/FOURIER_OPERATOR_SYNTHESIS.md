@@ -62,3 +62,14 @@ In-Formation-Space now has:
 - an audit of actual FFT/WHT call sites.
 
 The optimized-size DFT/WHT circuit itself has not yet been ported. The existing FFT and butterfly paths remain independent references until exactness, scalar-domain compatibility, and measured performance are established.
+
+
+## 6. Verified finite-order consequences
+
+The VL-Math formalizations are now merged and Lean-verified:
+
+- The off-diagonal error of a finite triangular batch is nilpotent with explicit exponent bounded by the number of copies.
+- The oriented seed factors a three-state matrix through two intermediate coordinates.
+- Tensoring preserves the orientation invariant and multiplies relative intermediate dimensions: \(2/3\) for one seed and \(4/9\) for two tensor copies.
+
+This gives a concrete route to recursively shrinking intermediate representation relative to state dimension. The full recursive family and the optimal circuit-size recurrence are still separate proof/build targets.
