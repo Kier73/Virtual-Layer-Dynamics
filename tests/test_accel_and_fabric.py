@@ -17,9 +17,9 @@ from vld.accel import (
     encode_bf16_le,
     encode_f32_le,
     get_native_accelerator,
-    _native_compile_timeout_seconds,
     has_numpy,
 )
+from vld.accel.native import _native_compile_timeout_seconds
 from vld.fabric import (
     InformationFlowCodec,
     StreamPipeVantage,
