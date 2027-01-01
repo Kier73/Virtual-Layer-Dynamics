@@ -21,6 +21,26 @@ from typing import Sequence
 _COMPILE_LOCK = threading.Lock()
 
 
+def _native_compile_timeout_seconds() -> int:
+    """Return a bounded compile timeout for first-use native backend builds."""
+    raw = os.environ.get("VLD_NATIVE_COMPILE_TIMEOUT_SECONDS", "120")
+    try:
+        seconds = int(raw)
+    except (TypeError, ValueError):
+        seconds = 120
+    return max(1, min(seconds, 600))
+
+
+def _run_rustc(command: Sequence[str], timeout: int) -> subprocess.CompletedProcess[str] | None:
+    """Run rustc, returning None when the optional native build times out."""
+    try:
+        return subprocess.run(
+            list(command), capture_output=True, text=True, timeout=timeout, check=False
+        )
+    except subprocess.TimeoutExpired:
+        return None
+
+
 def _shared_lib_suffix() -> str:
     if os.name == "nt":
         return ".dll"
@@ -181,7 +201,7 @@ class NativeRustAccelerator:
             if not target_lib.is_file():
                 root.mkdir(parents=True, exist_ok=True)
                 tmp_lib = root / f"tmp_{os.getpid()}_{src_sha[:16]}{suffix}"
-                proc = subprocess.run(
+                proc = _run_rustc(
                     [
                         rustc_bin,
                         "--edition",
@@ -194,12 +214,13 @@ class NativeRustAccelerator:
                         "-o",
                         str(tmp_lib),
                     ],
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                    check=False,
+                    timeout=_native_compile_timeout_seconds(),
                 )
-                if proc.returncode != 0 or not tmp_lib.is_file():
+                if proc is None or proc.returncode != 0 or not tmp_lib.is_file():
+                    try:
+                        tmp_lib.unlink()
+                    except FileNotFoundError:
+                        pass
                     return cls(None)
                 try:
                     os.replace(tmp_lib, target_lib)
