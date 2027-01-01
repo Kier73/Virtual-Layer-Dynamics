@@ -17,6 +17,7 @@ from vld.accel import (
     encode_bf16_le,
     encode_f32_le,
     get_native_accelerator,
+    _native_compile_timeout_seconds,
     has_numpy,
 )
 from vld.fabric import (
@@ -33,6 +34,15 @@ from vld.fabric import (
 from vld.ground import AffineOrbitLaw, VirtualGroundSpec
 from vld.journal import IdempotencyConflictError
 from vld.memory import InMemoryPageBacking, PagedObjectStore
+
+
+def test_native_compile_timeout_is_configurable_and_bounded(monkeypatch) -> None:
+    monkeypatch.setenv("VLD_NATIVE_COMPILE_TIMEOUT_SECONDS", "180")
+    assert _native_compile_timeout_seconds() == 180
+    monkeypatch.setenv("VLD_NATIVE_COMPILE_TIMEOUT_SECONDS", "not-an-integer")
+    assert _native_compile_timeout_seconds() == 120
+    monkeypatch.setenv("VLD_NATIVE_COMPILE_TIMEOUT_SECONDS", "9999")
+    assert _native_compile_timeout_seconds() == 600
 
 
 def test_numeric_engine_stdlib_numpy_and_native_rust_parity() -> None:
