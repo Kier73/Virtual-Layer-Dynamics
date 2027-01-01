@@ -21,6 +21,16 @@ from typing import Sequence
 _COMPILE_LOCK = threading.Lock()
 
 
+def _native_compile_timeout_seconds() -> int:
+    """Return a bounded compile timeout for first-use native backend builds."""
+    raw = os.environ.get("VLD_NATIVE_COMPILE_TIMEOUT_SECONDS", "120")
+    try:
+        seconds = int(raw)
+    except (TypeError, ValueError):
+        seconds = 120
+    return max(1, min(seconds, 600))
+
+
 def _shared_lib_suffix() -> str:
     if os.name == "nt":
         return ".dll"
@@ -196,7 +206,7 @@ class NativeRustAccelerator:
                     ],
                     capture_output=True,
                     text=True,
-                    timeout=30,
+                    timeout=_native_compile_timeout_seconds(),
                     check=False,
                 )
                 if proc.returncode != 0 or not tmp_lib.is_file():
